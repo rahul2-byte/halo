@@ -106,3 +106,62 @@ def test_unsafe_file_name_rejected():
 def test_halo_adapter_imports():
     pytest.importorskip("halo.environments.sandbox.factory")
     from sensorbench.sandbox import HaloBackend  # noqa: F401
+
+
+# ---- uidjail -------------------------------------------------------------------------------------------------
+from sensorbench.sandbox import UidJailBackend, harden_paths, scrubbed_env  # noqa: E402
+
+root_only = pytest.mark.skipif(os.geteuid() != 0, reason="needs root")
+
+
+def test_scrubbed_env_has_no_secrets():
+    env = scrubbed_env("/w", {"HF_TOKEN": "x", "WANDB_API_KEY": "y", "LANG": "en_US.UTF-8"})
+    assert env["HOME"] == "/w" and env["LANG"] == "en_US.UTF-8"
+    assert not any(k.endswith(("_KEY", "_TOKEN")) or k.startswith(("HF_", "WANDB", "WHITECIRCLE")) for k in env)
+    assert env["OMP_NUM_THREADS"] == "1"
+
+
+def test_harden_paths(tmp_path):
+    d = tmp_path / "root" / "files"
+    d.mkdir(parents=True)
+    f = d / "a.csv"
+    f.write_text("x")
+    f.chmod(0o644)
+    j = tmp_path / "train.jsonl"
+    j.write_text("{}")
+    harden_paths(tmp_path / "root", j, tmp_path / "missing")
+    assert oct(f.stat().st_mode & 0o777) == "0o600"
+    assert oct(d.stat().st_mode & 0o777) == "0o700"
+    assert oct(j.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="non-root fallback")
+def test_uidjail_nonroot_falls_back():
+    assert make_sandbox("uidjail").name == "subprocess"
+    with pytest.raises(SandboxInfraError):
+        UidJailBackend()
+
+
+@root_only
+def test_uidjail_root_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("ORACLE")
+    secret.chmod(0o600)
+    tmp_path.chmod(0o755)
+    b = UidJailBackend(base=str(tmp_path / "jail"))
+    s = b.open_session(CSV)
+    try:
+        r = s.run("import pandas as pd, os\nprint(int(pd.read_csv('a.csv').y.sum()), os.getuid())")
+        assert r.ok and r.stdout.split() == ["6", "65534"]
+        assert not s.run(f"print(open({str(secret)!r}).read())").ok
+        assert not s.run("print(open('/proc/1/environ').read())").ok
+        r = s.run("import os; print(os.environ.get('HF_TOKEN'), sorted(k for k in os.environ if 'TOKEN' in k or 'KEY' in k))")
+        assert r.ok and "hf_secret" not in r.stdout and r.stdout.startswith("None")
+        assert not s.run("import os; os.setuid(0)").ok
+        assert s.run("while True: pass", timeout=1.5).timed_out
+        if b.net_isolated:
+            assert not s.run("import socket; socket.create_connection(('1.1.1.1', 53), 2)").ok
+    finally:
+        s.close()
+    assert make_sandbox("auto").name  # probe chain works

@@ -11,7 +11,10 @@ environment_type: sensorbench
 max_turns: 8
 environment_kwargs:
   data_root: data/sensorbench          # directory holding files/ (CSV payloads referenced by each row's `files`)
-  sandbox_backend: bubblewrap          # Halo SandboxExecutor; needs root + bwrap + subuid (true in the Halo image)
+  # auto = Halo bubblewrap -> own bwrap -> uidjail (root, e.g. HF Jobs: no user namespaces) -> unconfined; each probed.
+  # With uidjail, data_root (+ protect_paths) are chmod'ed 0700/0600 at env init; list the dataset file(s) here too.
+  sandbox_backend: auto
+  # protect_paths: [data/sensorbench/train.parquet]
   code_timeout: 10
   memory_limit_mb: 1024
   # tool_error_penalty: 0.0            # default 0.0; keep small (<=0.05) if used

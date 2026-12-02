@@ -9,6 +9,8 @@ Answers/oracles are never passed to a session; only the CSV files are.
 
 from __future__ import annotations
 
+import ctypes
+import logging
 import os
 import resource
 import shutil
@@ -17,6 +19,8 @@ import sys
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_MEMORY_MB = 1024
@@ -98,11 +102,11 @@ def _limits(memory_mb: int, timeout: float):
     return apply
 
 
-def _run_argv(argv: list[str], cwd: str | None, env: dict, timeout: float, memory_mb: int) -> RunResult:
+def _run_argv(argv: list[str], cwd: str | None, env: dict, timeout: float, memory_mb: int, preexec=None) -> RunResult:
     try:
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True, preexec_fn=_limits(memory_mb, timeout),
+            start_new_session=True, preexec_fn=preexec or _limits(memory_mb, timeout),
         )
     except OSError as exc:
         raise SandboxInfraError(f"cannot start sandbox process: {exc}") from exc
@@ -235,6 +239,126 @@ class BwrapBackend:
         pass
 
 
+# --------------------------------------------------------------------------------------------------------------
+# uidjail: root-only backend for containers without user namespaces (HF Jobs). Model code runs as an unprivileged
+# uid in a fresh 0700 workdir, with scrubbed env, rlimits, own session and (best effort) its own network namespace.
+# NOT a full sandbox: it relies on file permissions, so anything root-owned must be 0600/0700 (see harden_paths).
+# --------------------------------------------------------------------------------------------------------------
+_CLONE_NEWNET = 0x40000000
+_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "PYTHONDONTWRITEBYTECODE", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                  "OPENBLAS_NUM_THREADS", "HOME", "TZ")
+_net_warned = False
+
+
+def scrubbed_env(workdir: str, base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Minimal child environment: fixed allowlist only; never inherits secrets (HF_TOKEN, WANDB_*, *_KEY, ...)."""
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": workdir, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+        "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+    # allowlisted overrides from the parent are limited to non-secret locale/path style keys
+    for k in ("LANG", "LC_ALL", "TZ"):
+        if base and k in base:
+            env[k] = base[k]
+    assert set(env) <= set(_ENV_ALLOWLIST)
+    return env
+
+
+def harden_paths(*paths: str | os.PathLike) -> None:
+    """chmod dirs 0700 and files 0600 (recursively) so an unprivileged jail uid cannot read them. Call as root."""
+    for path in paths:
+        path = str(path)
+        if not os.path.exists(path):
+            continue
+        if os.path.isdir(path) and not os.path.islink(path):
+            for root, dirs, files in os.walk(path):
+                os.chmod(root, 0o700)
+                for f in files:
+                    fp = os.path.join(root, f)
+                    if not os.path.islink(fp):
+                        os.chmod(fp, 0o600)
+        elif not os.path.islink(path):
+            os.chmod(path, 0o600)
+        # every parent directory the jail uid could use to traverse stays as is; the data itself is unreadable.
+
+
+def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool):
+    def apply():
+        os.umask(0o077)
+        if net:
+            try:
+                ctypes.CDLL(None, use_errno=True).unshare(_CLONE_NEWNET)
+            except Exception:
+                pass
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+        if os.getuid() == 0 or os.geteuid() == 0:
+            os._exit(111)  # privilege drop failed: never run model code as root
+        mb = memory_mb * 2**20
+        resource.setrlimit(resource.RLIMIT_AS, (mb, mb))
+        cpu = int(timeout) + 2
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 2**20, 64 * 2**20))
+        resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return apply
+
+
+class _UidJailSession(_DirSession):
+    def __init__(self, backend: "UidJailBackend", files):
+        os.makedirs(backend.base, mode=0o711, exist_ok=True)
+        os.chmod(backend.base, 0o711)  # traversable, not listable
+        self.workdir = tempfile.mkdtemp(prefix="s_", dir=backend.base)
+        self.backend = backend
+        try:
+            os.chmod(self.workdir, 0o700)
+            _write_files(self.workdir, files)
+            for root, dirs, fs in os.walk(self.workdir):
+                for n in [root] + [os.path.join(root, x) for x in dirs + fs]:
+                    os.chown(n, backend.uid, backend.gid, follow_symlinks=False)
+        except Exception:
+            self.close()
+            raise
+
+    def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        b = self.backend
+        pre = _jail_preexec(b.uid, b.gid, b.memory_mb, timeout, b.net_isolated)
+        return _run_argv([sys.executable, "-I", "-c", code], self.workdir, scrubbed_env(self.workdir), timeout,
+                         b.memory_mb, preexec=pre)
+
+
+class UidJailBackend:
+    name = "uidjail"
+    confined = True  # by uid + permissions only; see module notes
+
+    def __init__(self, memory_mb: int = DEFAULT_MEMORY_MB, uid: int = 65534, gid: int | None = None,
+                 base: str = "/tmp/sb_jail", **_):
+        global _net_warned
+        if os.geteuid() != 0:
+            raise SandboxInfraError("uidjail needs root")
+        self.memory_mb, self.uid, self.base = memory_mb, uid, base
+        self.gid = uid if gid is None else gid
+        self.net_isolated = False
+        try:  # can a child unshare a network namespace here?
+            subprocess.run([sys.executable, "-c", "pass"], check=True, capture_output=True, timeout=15,
+                           preexec_fn=lambda: ctypes.CDLL(None, use_errno=True).unshare(_CLONE_NEWNET) == 0
+                           or os._exit(112))
+            self.net_isolated = True
+        except Exception:
+            if not _net_warned:
+                log.warning("uidjail: cannot unshare the network namespace; network is NOT isolated")
+                _net_warned = True
+
+    def open_session(self, files: Mapping[str, bytes]):
+        return _UidJailSession(self, files)
+
+    def close(self) -> None:
+        pass
+
+
 class _HaloSession:
     def __init__(self, session, files: Mapping[str, bytes]):
         self._s = session
@@ -277,19 +401,48 @@ class HaloBackend:
         self._ex.close()
 
 
+def probe(backend) -> bool:
+    """A real run must succeed; construction alone proves nothing (Halo's bubblewrap constructs, then fails)."""
+    try:
+        sess = backend.open_session({"p.txt": b"1"})
+        try:
+            r = sess.run("print(open('p.txt').read().strip())", timeout=20.0)
+        finally:
+            sess.close()
+        return r.ok and r.stdout.strip() == "1"
+    except Exception as exc:
+        log.warning("sandbox probe failed for %s: %s", getattr(backend, "name", backend), exc)
+        return False
+
+
+def _unconfined(memory_mb):
+    log.warning("SENSORBENCH SANDBOX IS UNCONFINED: model code runs as the current user with no isolation. "
+                "Use only for development.")
+    return SubprocessBackend(memory_mb)
+
+
 def make_sandbox(backend: str = "auto", memory_mb: int = DEFAULT_MEMORY_MB, **options):
-    """``auto``: Halo bubblewrap if Halo is importable and the jail works, else our bwrap, else unconfined subprocess."""
+    """``auto``: Halo bubblewrap -> our bwrap -> uidjail (root) -> unconfined subprocess; each must pass a probe run."""
     if backend in ("bubblewrap", "modal", "remote", "baseten", "local"):
         return HaloBackend(backend, memory_mb=memory_mb, **options)
     if backend == "bwrap":
         return BwrapBackend(memory_mb)
+    if backend == "uidjail":
+        if os.geteuid() != 0:
+            return _unconfined(memory_mb)
+        return UidJailBackend(memory_mb, **options)
     if backend == "subprocess":
         return SubprocessBackend(memory_mb)
     if backend != "auto":
         raise ValueError(f"unknown sandbox backend {backend!r}")
-    for factory in (lambda: HaloBackend("bubblewrap", memory_mb=memory_mb), lambda: BwrapBackend(memory_mb)):
+    factories = [lambda: HaloBackend("bubblewrap", memory_mb=memory_mb), lambda: BwrapBackend(memory_mb)]
+    if os.geteuid() == 0:
+        factories.append(lambda: UidJailBackend(memory_mb, **options))
+    for factory in factories:
         try:
-            return factory()
+            b = factory()
         except Exception:
             continue
-    return SubprocessBackend(memory_mb)
+        if probe(b):
+            return b
+    return _unconfined(memory_mb)

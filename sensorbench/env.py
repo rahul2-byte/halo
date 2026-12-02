@@ -22,6 +22,7 @@ from sensorbench.sandbox import (
     DEFAULT_TIMEOUT,
     RunResult,
     SandboxInfraError,
+    harden_paths,
     make_sandbox,
     tool_message,
 )
@@ -198,12 +199,16 @@ if HALO_AVAILABLE:
             memory_limit_mb: int = DEFAULT_MEMORY_MB,
             system_prompt: str | None = None,
             sandbox: Any = None,
+            protect_paths: list | None = None,
             **kwargs,
         ):
             self.data_root = str(data_root)
             self.code_timeout = code_timeout
             self._sessions: dict[int, Any] = {}
             self.sandbox = sandbox or make_sandbox(sandbox_backend, memory_mb=memory_limit_mb, **(sandbox_options or {}))
+            if getattr(self.sandbox, "name", "") == "uidjail" and os.geteuid() == 0:
+                # jail uid must not read other items' CSVs / the dataset: chmod them root-only (never write answers)
+                harden_paths(self.data_root, *(protect_paths or []))
             registry = NativeToolRegistry().register(NativeTool(
                 name=prompts.TOOL_NAME,
                 description=prompts.TOOL_DESCRIPTION,
