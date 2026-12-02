@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Snapshot our code into a PRIVATE HF dataset repo (no GitHub token needed in jobs).
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+cd "$REPO_ROOT"
+STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
+for d in sensorbench examples/grpo/environmental/sensorbench examples/sft/sensorbench; do
+  [ -d "$d" ] && mkdir -p "$STAGE/$d" && cp -r "$d/." "$STAGE/$d/"
+done
+find "$STAGE" \( -name __pycache__ -o -name .pytest_cache -o -name data -o -name checkpoints -o -name .git -o -name '.env*' \) -prune -exec rm -rf {} +
+hf repos create "$CODE_REPO" --repo-type dataset --private --exist-ok >/dev/null
+hf upload "$CODE_REPO" "$STAGE" . --repo-type dataset --delete "*" --commit-message "code snapshot $(date -u +%FT%TZ)"
+echo "pushed -> $CODE_REPO"
