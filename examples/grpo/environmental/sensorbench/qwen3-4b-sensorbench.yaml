@@ -1,0 +1,65 @@
+# DRAFT - SensorBench environment GRPO on Qwen3-4B-Instruct-2507. Not yet GPU-verified.
+# Launch (>=2 GPUs: 1 trainer + 1 vLLM). vLLM must run with:
+#   --return-tokens-as-token-ids --enable-auto-tool-choice --tool-call-parser hermes
+# (Dockerfile.vllm / docker-compose.vllm.yml default to hermes; confirm Qwen3-4B-Instruct-2507 emits <tool_call> JSON.)
+#   PYTHONPATH=. torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py <this file>
+
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+attn_implementation: flash_attention_2
+
+environment_type: sensorbench
+max_turns: 8
+environment_kwargs:
+  data_root: data/sensorbench          # directory holding files/ (CSV payloads referenced by each row's `files`)
+  sandbox_backend: bubblewrap          # Halo SandboxExecutor; needs root + bwrap + subuid (true in the Halo image)
+  code_timeout: 10
+  memory_limit_mb: 1024
+  # tool_error_penalty: 0.0            # default 0.0; keep small (<=0.05) if used
+
+rewards:
+  - source: environment                # exact-match objective -> reward/objective
+    weight: 1.0
+  # - source: whitecircle              # TODO fill from `whitehalo run create-whitecircle-policies` output
+  #   name: antihack
+  #   weight: 0.4
+  #   view: full
+  #   policies: [POLICY_ID_FALSE_SUCCESS, POLICY_ID_FABRICATED_OUTPUT, POLICY_ID_TAMPERING]
+
+# Dataset rows: prompt, answer, files, id, template. Arrow needs uniform types, so store `answer` and `files`
+# as JSON strings (the env decodes them).
+dataset:
+- data/sensorbench/train.parquet       # TODO final path / HF dataset id
+test_size: 0.02
+prompt_field: prompt
+answer_field: answer
+context_fields: [files, id, template]
+
+rollout_actor_budget: 64
+rollout_temperature: 0.7
+rollout_max_tokens: 4096
+rollout_thinking: false                # Instruct-2507 has no thinking mode
+
+num_generations: 8
+beta: 0.01
+epsilon: 0.2
+scale_rewards: batch
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 8
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 20
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+output_dir: checkpoints/sensorbench-qwen3-4b
+eval_strategy: steps
+eval_steps: 100
+save_strategy: steps                   # the WhiteCircle recipes use "no" - we need checkpoints
+save_steps: 50
+save_total_limit: 3
+save_only_model: true
+logging_steps: 1
+report_to: wandb
+log_completions: true

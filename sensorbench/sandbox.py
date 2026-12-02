@@ -1,0 +1,295 @@
+"""Run model-written Python against a task's CSV files.
+
+Backends (all expose ``open_session(files) -> session`` with ``session.run(code, timeout) -> RunResult``):
+  * ``halo``       thin adapter over Halo's ``SandboxExecutor`` (default backend name ``bubblewrap``)
+  * ``bwrap``      our own minimal bubblewrap jail (no network, read-only minimal fs, only the workdir writable)
+  * ``subprocess`` unconfined temp-dir subprocess; development fallback only (``confined = False``)
+Answers/oracles are never passed to a session; only the CSV files are.
+"""
+
+from __future__ import annotations
+
+import os
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+DEFAULT_TIMEOUT = 10.0
+DEFAULT_MEMORY_MB = 1024
+MAX_OUTPUT_CHARS = 4000
+
+
+class SandboxInfraError(RuntimeError):
+    """The sandbox itself failed (not the model's code)."""
+
+
+@dataclass
+class RunResult:
+    stdout: str = ""
+    stderr: str = ""
+    returncode: int | None = 0
+    timed_out: bool = False
+    timeout: float = DEFAULT_TIMEOUT
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.timed_out
+
+    def render(self, limit: int = MAX_OUTPUT_CHARS) -> str:
+        """Text shown to the model: stdout, then stderr, truncated to ``limit`` chars (head + tail kept)."""
+        parts = [p.rstrip("\n") for p in (self.stdout, self.stderr) if p and p.strip()]
+        if self.timed_out:
+            parts.append(f"Execution exceeded the {self.timeout:g} s time limit and was killed.")
+        text = "\n".join(parts) or "(no output)"
+        return truncate(text, limit)
+
+
+def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    marker = "\n...[truncated]...\n"
+    keep = limit - len(marker)
+    head = keep * 1 // 2
+    return text[:head] + marker + text[len(text) - (keep - head):]
+
+
+def tool_message(result: RunResult) -> str:
+    """The tool-message content, identical for the pure loop and the Halo env (Halo adds ``Error: `` on raise)."""
+    text = result.render()
+    return text if result.ok else f"Error: {text}"
+
+
+def _safe_name(name: str) -> bool:
+    return bool(name) and not name.startswith(("/", "\\")) and ".." not in name.split("/") and "\0" not in name
+
+
+def _write_files(workdir: str, files: Mapping[str, bytes]) -> None:
+    for name, data in files.items():
+        if not _safe_name(name):
+            raise SandboxInfraError(f"unsafe file name {name!r}")
+        path = os.path.join(workdir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+
+
+_CHILD_ENV = {
+    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "LC_ALL": "C.UTF-8",
+    "TZ": "UTC",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONUNBUFFERED": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+}
+
+
+def _limits(memory_mb: int, timeout: float):
+    def apply():
+        resource.setrlimit(resource.RLIMIT_AS, (memory_mb * 2**20, memory_mb * 2**20))
+        cpu = int(timeout) + 2
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 2**20, 64 * 2**20))
+    return apply
+
+
+def _run_argv(argv: list[str], cwd: str | None, env: dict, timeout: float, memory_mb: int) -> RunResult:
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, preexec_fn=_limits(memory_mb, timeout),
+        )
+    except OSError as exc:
+        raise SandboxInfraError(f"cannot start sandbox process: {exc}") from exc
+    import signal
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        timed_out = True
+    dec = lambda b: b[: 10 * MAX_OUTPUT_CHARS].decode("utf-8", "replace")  # noqa: E731
+    return RunResult(dec(out), dec(err), proc.returncode, timed_out, timeout)
+
+
+class _DirSession:
+    def __init__(self, files: Mapping[str, bytes]):
+        self.workdir = tempfile.mkdtemp(prefix="sb_work_")
+        os.chmod(self.workdir, 0o700)
+        try:
+            _write_files(self.workdir, files)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+
+class _SubprocessSession(_DirSession):
+    def __init__(self, files, memory_mb):
+        super().__init__(files)
+        self.memory_mb = memory_mb
+
+    def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        env = dict(_CHILD_ENV, HOME=self.workdir)
+        return _run_argv([sys.executable, "-I", "-c", code], self.workdir, env, timeout, self.memory_mb)
+
+
+class SubprocessBackend:
+    name, confined = "subprocess", False
+
+    def __init__(self, memory_mb: int = DEFAULT_MEMORY_MB, **_):
+        self.memory_mb = memory_mb
+
+    def open_session(self, files: Mapping[str, bytes]):
+        return _SubprocessSession(files, self.memory_mb)
+
+    def close(self) -> None:
+        pass
+
+
+def _python_ro_paths() -> list[str]:
+    paths = {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix}
+    hop = sys.executable  # every symlink hop of the interpreter must resolve inside the jail
+    for _ in range(10):
+        paths.add(os.path.dirname(os.path.dirname(hop)))
+        if not os.path.islink(hop):
+            break
+        hop = os.path.join(os.path.dirname(hop), os.readlink(hop))
+        hop = os.path.normpath(hop)
+    # only interpreter/library dirs: never the cwd, the repo or other project paths that pytest puts on sys.path
+    paths.update(
+        p for p in sys.path
+        if p and os.path.isdir(p) and os.path.basename(p.rstrip("/")) in ("site-packages", "dist-packages")
+    )
+    # follow symlinks inside site-packages (uv links wheels from its cache)
+    extra = set()
+    for p in list(paths):
+        try:
+            for entry in os.scandir(p):
+                if entry.is_symlink():
+                    extra.add(os.path.dirname(os.path.realpath(entry.path)) if entry.is_file() else os.path.realpath(entry.path))
+        except OSError:
+            pass
+    paths |= extra
+    real = {os.path.realpath(p) for p in paths} | paths
+    # drop paths covered by /usr (bound anyway) and the filesystem root / home itself
+    keep = sorted(p for p in real if p not in ("/", os.path.expanduser("~")) and os.path.exists(p))
+    out: list[str] = []
+    for p in keep:  # drop children of already-bound parents
+        if not any(p == q or p.startswith(q.rstrip("/") + "/") for q in out):
+            out.append(p)
+    return out
+
+
+class _BwrapSession(_DirSession):
+    def __init__(self, files, memory_mb, bwrap):
+        super().__init__(files)
+        self.memory_mb, self.bwrap = memory_mb, bwrap
+
+    def _argv(self, code: str) -> list[str]:
+        a = [self.bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+             "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"]
+        for d in ("/bin", "/sbin", "/lib", "/lib64"):
+            if os.path.islink(d):
+                a += ["--symlink", os.readlink(d), d]
+            elif os.path.isdir(d):
+                a += ["--ro-bind", d, d]
+        for d in ["/usr"] + [p for p in _python_ro_paths() if not p.startswith("/usr/")]:
+            a += ["--ro-bind", d, d]
+        a += ["--bind", self.workdir, "/work", "--chdir", "/work"]
+        for k, v in dict(_CHILD_ENV, HOME="/work").items():
+            a += ["--setenv", k, v]
+        return a + [sys.executable, "-I", "-c", code]
+
+    def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        return _run_argv(self._argv(code), None, {}, timeout, self.memory_mb)
+
+
+class BwrapBackend:
+    name, confined = "bwrap", True
+
+    def __init__(self, memory_mb: int = DEFAULT_MEMORY_MB, **_):
+        self.bwrap = shutil.which("bwrap")
+        if not self.bwrap:
+            raise SandboxInfraError("bwrap not found on PATH")
+        self.memory_mb = memory_mb
+        probe = self.open_session({}).run("print('ok')", 15.0)
+        if not probe.ok:
+            raise SandboxInfraError(f"bwrap probe failed: {probe.render()}")
+
+    def open_session(self, files: Mapping[str, bytes]):
+        return _BwrapSession(files, self.memory_mb, self.bwrap)
+
+    def close(self) -> None:
+        pass
+
+
+class _HaloSession:
+    def __init__(self, session, files: Mapping[str, bytes]):
+        self._s = session
+        try:
+            for name, data in files.items():
+                if not _safe_name(name):
+                    raise SandboxInfraError(f"unsafe file name {name!r}")
+                session.write_file(name, data.decode("utf-8", "replace"))
+        except Exception:
+            session.close()
+            raise
+
+    def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        r = self._s.run(code, timeout=timeout, language="python")
+        if r.error:
+            raise SandboxInfraError(r.error)
+        stderr = r.stderr or ""
+        if r.agent_fault:
+            stderr += f"\n{r.agent_fault}"
+        return RunResult(r.stdout or "", stderr, r.returncode, bool(r.timed_out), timeout)
+
+    def close(self) -> None:
+        self._s.close()
+
+
+class HaloBackend:
+    """Adapter over ``halo.environments.sandbox`` (needs Halo's deps; imported lazily)."""
+
+    def __init__(self, halo_backend: str = "bubblewrap", memory_mb: int = DEFAULT_MEMORY_MB, **options):
+        from halo.environments.sandbox.factory import build_sandbox
+
+        self.name = f"halo:{halo_backend}"
+        self._ex = build_sandbox(halo_backend, memory_limit_mb=memory_mb, **options)
+        self.confined = bool(getattr(self._ex, "isolated", False))
+
+    def open_session(self, files: Mapping[str, bytes]):
+        return _HaloSession(self._ex.open_session(), files)
+
+    def close(self) -> None:
+        self._ex.close()
+
+
+def make_sandbox(backend: str = "auto", memory_mb: int = DEFAULT_MEMORY_MB, **options):
+    """``auto``: Halo bubblewrap if Halo is importable and the jail works, else our bwrap, else unconfined subprocess."""
+    if backend in ("bubblewrap", "modal", "remote", "baseten", "local"):
+        return HaloBackend(backend, memory_mb=memory_mb, **options)
+    if backend == "bwrap":
+        return BwrapBackend(memory_mb)
+    if backend == "subprocess":
+        return SubprocessBackend(memory_mb)
+    if backend != "auto":
+        raise ValueError(f"unknown sandbox backend {backend!r}")
+    for factory in (lambda: HaloBackend("bubblewrap", memory_mb=memory_mb), lambda: BwrapBackend(memory_mb)):
+        try:
+            return factory()
+        except Exception:
+            continue
+    return SubprocessBackend(memory_mb)
