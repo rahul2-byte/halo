@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Eval a model on HF Jobs: ./eval_job.sh <model> [eval.sh args], e.g. ./eval_job.sh Qwen/Qwen3-4B-Instruct-2507 --split eval --n 100 --seeds 0
+# Uses Halo's vLLM image (the trainer image has no vllm). FLAVOR default rtx-pro-6000 ($2.75/h; h200 as fallback),
+# TIMEOUT default 45m. The job prints a RESULT_JSON: line at the end. Needs a prior ./push_code.sh.
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+[ -n "${HF_TOKEN:-}" ] || { echo "HF_TOKEN missing (expected in halo-private/.env)" >&2; exit 1; }
+MODEL="${1:?model id}"; shift
+VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
+hf jobs run --detach --name "sb-eval" --flavor "${FLAVOR:-rtx-pro-6000}" --timeout "${TIMEOUT:-45m}" \
+  --secrets HF_TOKEN -e CODE_REPO="$CODE_REPO" "$VLLM_IMAGE" -- bash -c '
+set -euo pipefail
+: "${HF_TOKEN:?HF_TOKEN secret missing in the job}"
+VLLM_PY="$(head -1 /usr/local/bin/vllm | sed "s/^#!//")"; [ -x "$VLLM_PY" ] || VLLM_PY=python3
+# The image'"'"'s own Python (vLLM + its openai/numpy/huggingface_hub) is NEVER modified. Everything else (code download,
+# item build/oracle, run_eval, sandbox) runs in a separate venv built on the same interpreter; only `vllm serve` uses the image.
+if command -v uv >/dev/null 2>&1; then
+  uv venv -q /work/evalenv --python "$VLLM_PY"
+  uv pip install --python /work/evalenv/bin/python -q pandas==2.3.3 numpy==2.4.6 openai==3.63.0 huggingface_hub==2.5.0
+else  # fallback when the image has no uv
+  "$VLLM_PY" -m venv /work/evalenv
+  /work/evalenv/bin/python -m pip install -q pandas==2.3.3 numpy==2.4.6 openai==3.63.0 huggingface_hub==2.5.0
+fi
+EVAL_PY=/work/evalenv/bin/python
+"$VLLM_PY" -c "import vllm; print(\"vllm\", vllm.__version__, \"(image python, untouched)\")"
+"$EVAL_PY" -c "import numpy, pandas, openai, huggingface_hub; print(\"evalenv: numpy\", numpy.__version__, \"pandas\", pandas.__version__, \"openai\", openai.__version__, \"huggingface_hub\", huggingface_hub.__version__)"
+"$EVAL_PY" -c "import os; from huggingface_hub import snapshot_download as d; d(repo_id=os.environ[\"CODE_REPO\"], repo_type=\"dataset\", local_dir=\"/work/sb\")"
+export PYTHON="$EVAL_PY" PYTHONPATH="/work/sb:${PYTHONPATH:-}"
+cd /work/sb
+exec bash sensorbench/scripts/eval.sh "$@"
+' eval_job "$MODEL" --out /tmp/sb_eval_out "$@"

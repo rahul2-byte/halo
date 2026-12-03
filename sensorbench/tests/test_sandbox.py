@@ -71,12 +71,20 @@ def test_confinement_bwrap():
             "print(open('/etc/passwd').read())",
             "print(open('../etc/passwd').read())",
             f"print(open({os.path.join(secret_dir, 'secret.txt')!r}).read())",
-            "import os; print(os.listdir(os.path.expanduser('/home/' + os.listdir('/home')[0]) + '/Project'))",
             "open('/usr/evil','w').write('x')",
         ]:
             r = s.run(code)
             assert not r.ok, code
             assert "ORACLE" not in r.render()
+        # Under /home only the read-only interpreter/site-packages paths (plus their parent dir stubs) may exist;
+        # which paths those are depends on the host's python layout (e.g. a repo-local .venv).
+        import sensorbench.sandbox as sb
+        allowed = [p.rstrip("/") for p in sb._python_ro_paths()]
+        walk = ("import os\nA=%r\nfor d, ds, fs in os.walk('/home'):\n    print(d)\n"
+                "    if d in A: ds[:]=[]; continue\n    for f in fs: print(os.path.join(d, f))" % allowed)
+        for line in s.run(walk).stdout.splitlines():
+            line = line.strip()
+            assert any(line == a or line.startswith(a + "/") or a.startswith(line + "/") for a in allowed), line
         r = s.run("import os; print(sorted(os.listdir('/')))")
         assert "etc" not in r.stdout and "root" not in r.stdout
         r = s.run("import socket; socket.create_connection(('1.1.1.1', 53), 2)")

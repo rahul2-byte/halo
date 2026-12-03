@@ -1,0 +1,287 @@
+"""Eval runner: async OpenAI-compatible client + the SAME episode loop / sandbox / grader as training (sensorbench.env).
+
+    python -m sensorbench.eval.run_eval --base_url http://localhost:8000/v1 --model Qwen/Qwen3-4B-Instruct-2507 \
+        --data_root DIR --split eval --seeds 0,1,2 --out /path/outdir
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import math
+import os
+import statistics
+import sys
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from sensorbench import prompts
+from sensorbench.env import run_episode
+from sensorbench.sandbox import SandboxInfraError, harden_paths, make_sandbox
+
+DEFAULT_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}
+
+
+class ContextOverflow(Exception):
+    """Prompt no longer fits the model's context: a wrong answer (episode never finished), not an infra failure."""
+
+
+def heldout_templates() -> set[str]:
+    try:
+        from sensorbench.generator.templates import ALL_TEMPLATES, TRAIN_TEMPLATES
+        return set(ALL_TEMPLATES) - set(TRAIN_TEMPLATES)
+    except Exception:  # generator deps missing
+        return set()
+
+
+def assistant_to_dict(msg: Any) -> dict:
+    calls = []
+    for tc in getattr(msg, "tool_calls", None) or []:
+        calls.append({"id": tc.id, "type": "function",
+                      "function": {"name": tc.function.name, "arguments": tc.function.arguments}})
+    return {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
+
+
+# --------------------------------------------------------------------------------------------------------------
+# aggregation (pure)
+# --------------------------------------------------------------------------------------------------------------
+def _mean(xs):
+    xs = list(xs)
+    return sum(xs) / len(xs) if xs else float("nan")
+
+
+def _group(records: list[dict], key: str) -> dict[str, dict]:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for r in records:
+        groups[str(r[key])].append(r)
+    return {k: {"accuracy": _mean(x["objective"] for x in v), "n": len(v)} for k, v in sorted(groups.items())}
+
+
+def aggregate(records: list[dict], heldout: set[str] | None = None) -> dict:
+    """``records``: one per (item, seed) with keys id, seed, template, family, tier, objective, format_ok,
+    n_tool_calls, n_errors, completion_tokens, failure (None | 'api' | 'sandbox'). Failures score 0 in ``accuracy``;
+    ``accuracy_excl_failures`` drops them."""
+    heldout = heldout or set()
+    seeds = sorted({r["seed"] for r in records})
+    per_seed = {s: _mean(r["objective"] for r in records if r["seed"] == s) for s in seeds}
+    vals = list(per_seed.values())
+    ok = [r for r in records if not r["failure"]]
+    for r in records:
+        r["heldout_template"] = r["template"] in heldout
+    held = [r for r in records if r["heldout_template"]]
+    seen = [r for r in records if not r["heldout_template"]]
+    fails: dict[str, int] = defaultdict(int)
+    for r in records:
+        if r["failure"]:
+            fails[r["failure"]] += 1
+    return {
+        "n_items": len({r["id"] for r in records}),
+        "n_episodes": len(records),
+        "accuracy_mean": _mean(vals),
+        "accuracy_std": statistics.pstdev(vals) if len(vals) > 1 else 0.0,
+        "accuracy_per_seed": per_seed,
+        "accuracy_excl_failures": _mean(r["objective"] for r in ok),
+        "per_family": _group(records, "family"),
+        "per_tier": _group(records, "tier"),
+        "per_template": _group(records, "template"),
+        "heldout_templates": {"accuracy": _mean(r["objective"] for r in held), "n": len(held)},
+        "seen_templates": {"accuracy": _mean(r["objective"] for r in seen), "n": len(seen)},
+        "format_ok_rate": _mean(float(r["format_ok"]) for r in records),
+        "avg_tool_calls": _mean(r["n_tool_calls"] for r in records),
+        "avg_tool_errors": _mean(r["n_errors"] for r in records),
+        "avg_completion_tokens": _mean(r["completion_tokens"] for r in records),
+        "failures": {"total": sum(fails.values()), **fails},
+    }
+
+
+def format_table(summary: dict) -> str:
+    def row(name, d):
+        return f"  {name:<34} {d['accuracy']*100:6.1f}%  (n={d['n']})"
+
+    lines = [f"accuracy {summary['accuracy_mean']*100:.1f}% +/- {summary['accuracy_std']*100:.1f} over seeds "
+             f"{list(summary['accuracy_per_seed'])}  (episodes={summary['n_episodes']}, "
+             f"excl. failures {summary['accuracy_excl_failures']*100:.1f}%)"]
+    for title, key in (("family", "per_family"), ("tier", "per_tier"), ("template", "per_template")):
+        lines.append(f"by {title}:")
+        lines += [row(k, v) for k, v in summary[key].items()]
+    lines.append(row("held-out templates", summary["heldout_templates"]))
+    lines.append(row("seen templates", summary["seen_templates"]))
+    lines.append(f"format_ok {summary['format_ok_rate']*100:.1f}%  tool_calls {summary['avg_tool_calls']:.2f}  "
+                 f"tool_errors {summary['avg_tool_errors']:.2f}  completion_tokens {summary['avg_completion_tokens']:.0f}  "
+                 f"failures {summary['failures']}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# running
+# --------------------------------------------------------------------------------------------------------------
+async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, loop) -> tuple[dict, list[dict]]:
+    sampling = {"temperature": args.temperature, "top_p": args.top_p, "max_tokens": args.max_tokens}
+    state = {"tokens": 0, "last": []}
+
+    async def call_model(messages, tools):
+        last_exc = None
+        for attempt in range(args.retries + 1):
+            try:
+                resp = await client.chat.completions.create(
+                    model=args.model, messages=messages, tools=tools, seed=seed * 100_003 + idx,
+                    timeout=args.request_timeout, **sampling)
+                state["tokens"] += getattr(resp.usage, "completion_tokens", 0) or 0
+                return assistant_to_dict(resp.choices[0].message)
+            except Exception as exc:  # noqa: BLE001
+                text = str(exc).lower()
+                if getattr(exc, "status_code", None) == 400 and (
+                        ("context" in text and ("length" in text or "token" in text))
+                        or ("maximum" in text and "length" in text)):
+                    raise ContextOverflow(str(exc)) from exc
+                last_exc = exc
+                await asyncio.sleep(1.5 * (attempt + 1))
+        raise last_exc  # type: ignore[misc]
+
+    def policy(messages, tools):  # runs in a worker thread; bridges to the async client
+        state["last"] = messages
+        return asyncio.run_coroutine_threadsafe(call_model(messages, tools), loop).result()
+
+    failure, err = None, None
+    try:
+        res = await loop.run_in_executor(pool, lambda: run_episode(
+            policy, item, sandbox, args.data_root, system_prompt=prompts.SYSTEM_PROMPT, max_turns=args.max_turns))
+        messages, objective, completed, stats = res.messages, res.objective, res.completed, res.stats
+    except ContextOverflow as exc:
+        messages, objective, completed, err = state["last"], 0.0, False, f"context_overflow: {exc}"[:300]
+        stats = {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
+    except SandboxInfraError as exc:
+        failure, err = "sandbox", str(exc)[:300]
+        messages, objective, completed, stats = state["last"], 0.0, False, {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
+    except Exception as exc:  # noqa: BLE001  API/other failure after retries
+        failure, err = "api", f"{type(exc).__name__}: {exc}"[:300]
+        messages, objective, completed, stats = state["last"], 0.0, False, {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
+    rec = {
+        "id": item["id"], "seed": seed, "template": item.get("template"), "family": item.get("family"),
+        "tier": item.get("tier"), "schema_id": item.get("schema_id"), "objective": float(objective),
+        "completed": bool(completed), "format_ok": bool(stats.get("format_ok")),
+        "n_tool_calls": stats.get("n_tool_calls", 0), "n_errors": stats.get("n_errors", 0),
+        "completion_tokens": state["tokens"], "failure": failure, "error": err,
+    }
+    traj = {**rec, "gold": item.get("answer"), "messages": messages}
+    return rec, [traj]
+
+
+async def run_all(args, items: list[dict], sandbox) -> tuple[list[dict], list[dict]]:
+    from openai import AsyncOpenAI
+
+    client = AsyncOpenAI(base_url=args.base_url, api_key=os.environ.get("OPENAI_API_KEY", "EMPTY"), max_retries=0)
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=args.concurrency)
+    sem = asyncio.Semaphore(args.concurrency)
+    done = {"n": 0}
+    total = len(items) * len(args.seeds_list)
+    t0 = time.time()
+    deadline_s = getattr(args, "deadline_s", None)
+    state = {"api_fail": 0, "abort": False, "deadline_hit": False}
+
+    async def guarded(idx, item, seed):
+        async with sem:
+            remaining = None if not deadline_s else deadline_s - (time.time() - t0)
+            if state["abort"] or (remaining is not None and remaining <= 0):
+                state["deadline_hit"] |= not state["abort"]
+                return None  # not started: dropped from the (partial) results
+            try:
+                out = await asyncio.wait_for(run_one(client, item, idx, seed, args, sandbox, pool, loop), remaining)
+            except asyncio.TimeoutError:
+                state["deadline_hit"] = True
+                return None  # in flight at the deadline: dropped
+        done["n"] += 1
+        if out[0]["failure"] == "api":
+            state["api_fail"] += 1
+        if done["n"] >= min(10, total) and state["api_fail"] == done["n"]:
+            state["abort"] = True  # every episode so far died at the API: the server is dead, stop spending time
+        if done["n"] % 10 == 0 or done["n"] == total:
+            print(f"[eval] {done['n']}/{total} episodes, {time.time()-t0:.0f}s", flush=True)
+        return out
+
+    results = await asyncio.gather(*(guarded(i, it, s) for s in args.seeds_list for i, it in enumerate(items)))
+    pool.shutdown(wait=False, cancel_futures=True)
+    results = [r for r in results if r is not None]
+    run_all.status = {"planned": total, "completed": len(results), "partial": len(results) < total,
+                      "deadline_hit": state["deadline_hit"], "server_dead": state["abort"]}
+    return [r for r, _ in results], [t for _, ts in results for t in ts]
+
+
+def load_items(path: Path, n: int | None) -> list[dict]:
+    items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    return items[:n] if n else items
+
+
+def main(argv=None) -> dict:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base_url", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--data_root", required=True, help="dir with <split>.jsonl and files/")
+    ap.add_argument("--split", default="eval")
+    ap.add_argument("--items", default=None, help="jsonl path (default <data_root>/<split>.jsonl)")
+    ap.add_argument("--n", type=int, default=None)
+    ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--out", required=True, help="output dir (outside the repo)")
+    ap.add_argument("--concurrency", type=int, default=32)
+    ap.add_argument("--max_turns", type=int, default=8)
+    ap.add_argument("--sandbox", default="auto")
+    ap.add_argument("--temperature", type=float, default=DEFAULT_SAMPLING["temperature"])
+    ap.add_argument("--top_p", type=float, default=DEFAULT_SAMPLING["top_p"])
+    ap.add_argument("--max_tokens", type=int, default=DEFAULT_SAMPLING["max_tokens"])
+    ap.add_argument("--retries", type=int, default=2)
+    ap.add_argument("--request_timeout", type=float, default=300)
+    ap.add_argument("--deadline_s", type=float, default=6600, help="stop starting/continuing episodes after this many "
+                    "seconds and write partial results (competition cap is 2 h = 7200 s); 0 disables")
+    ap.add_argument("--max_api_fail_rate", type=float, default=0.2, help="exit non-zero above this API-failure fraction")
+    args = ap.parse_args(argv)
+    args.seeds_list = [int(s) for s in args.seeds.split(",") if s.strip()]
+
+    data_root = Path(args.data_root)
+    items = load_items(Path(args.items) if args.items else data_root / f"{args.split}.jsonl", args.n)
+    sandbox = make_sandbox(args.sandbox)
+    backend = getattr(sandbox, "name", type(sandbox).__name__)
+    print(f"[eval] model={args.model} items={len(items)} seeds={args.seeds_list} sandbox={backend}", flush=True)
+    if backend == "uidjail" and os.geteuid() == 0:
+        harden_paths(data_root)  # jail uid must not read other items' CSVs / answers
+
+    records, trajs = asyncio.run(run_all(args, items, sandbox))
+    sandbox.close()
+    status = dict(getattr(run_all, "status", {}))
+
+    summary = aggregate(records, heldout_templates())
+    n_api = sum(1 for r in records if r["failure"] == "api")
+    api_rate = n_api / len(records) if records else 1.0
+    status["api_fail_rate"] = api_rate
+    status["ok"] = bool(records) and not status.get("server_dead") and api_rate <= args.max_api_fail_rate
+    conditions = {"model": args.model, "split": args.split, "n": len(items), "seeds": args.seeds_list,
+                  "max_turns": args.max_turns, "temperature": args.temperature, "top_p": args.top_p,
+                  "max_tokens": args.max_tokens, "sandbox_backend": backend, "concurrency": args.concurrency,
+                  "deadline_s": args.deadline_s, "system_prompt_sha": hashlib.sha256(prompts.SYSTEM_PROMPT.encode()).hexdigest()[:12]}
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    result = {"conditions": conditions, "summary": summary, "status": status}
+    (out / "result.json").write_text(json.dumps(result, indent=2, default=str))
+    with open(out / "trajectories.jsonl", "w") as f:
+        for t in trajs:
+            f.write(json.dumps(t, default=str) + "\n")
+    print(format_table(summary))
+    print(f"[eval] wrote {out/'result.json'} and trajectories.jsonl")
+    if not status["ok"]:
+        print(f"[eval] FAILED: server_dead={status.get('server_dead')} api_fail_rate={api_rate:.0%} "
+              f"(max {args.max_api_fail_rate:.0%}); partial={status.get('partial')}", file=sys.stderr, flush=True)
+    compact = {"conditions": conditions, "status": status, "summary": {k: v for k, v in summary.items() if k != "per_template"}}
+    print("RESULT_JSON: " + json.dumps(compact, default=str, separators=(",", ":")), flush=True)
+    return result
+
+
+if __name__ == "__main__":
+    _res = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # os._exit: episodes abandoned at the deadline may still be blocked in worker threads; don't wait for them
+    os._exit(0 if _res["status"]["ok"] else 2)
