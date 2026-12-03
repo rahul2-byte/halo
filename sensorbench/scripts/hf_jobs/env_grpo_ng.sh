@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Env GRPO as an HF Jobs network group: 1 vLLM server job (alias "vllm") + 1 trainer job, both h200.
+# Env GRPO as an HF Jobs network group: 1 vLLM server job (alias "vllm") + 1 trainer job (alias "trainer"), both h200.
+# Trainer gets --rollout_server_url=http://<prefix>vllm:8000 (built inside the job) and VLLM_GROUP_HOST = its own IP for NCCL.
 # Usage: [DRY_RUN=1] env_grpo_ng.sh [config relative to repo root] [halo args...]
 # Cost control: cancels the vLLM job as soon as the trainer is terminal, or on Ctrl-C/TERM, or if vLLM dies first.
 set -euo pipefail
@@ -17,12 +18,12 @@ MAXCOST=$(python3 -c "print(round(($TRAINER_MIN+$VLLM_MIN)/60*$RATE,1))")
 VLLM_CMD=(hf jobs run --detach --name "${TAG}-vllm" --flavor "$FLAVOR" --timeout "${VLLM_MIN}m"
   --network-group "$GROUP" --network-alias vllm -e VLLM_SERVER_DEV_MODE=1 --secrets HF_TOKEN
   "$VLLM_IMAGE" -- vllm serve "$MODEL" --port 8000 --dtype auto
-  --weight-transfer-config '{"backend":"nccl"}' --return-tokens-as-token-ids
+  --weight-transfer-config '{"backend":"nccl"}' --moe-backend triton --return-tokens-as-token-ids
   --logprobs-mode processed_logprobs --enable-prefix-caching
   --enable-auto-tool-choice --tool-call-parser hermes
   --max-model-len 16384 --gpu-memory-utilization 0.85)
 TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$FLAVOR" --timeout "${TRAINER_MIN}m"
-  --network-group "$GROUP" --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
+  --network-group "$GROUP" --network-alias trainer --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -v "$HERE:/jobs:ro" "$IMAGE" --

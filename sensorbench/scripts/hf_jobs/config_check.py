@@ -3,6 +3,11 @@
 Parses the YAML through Halo's env-arm dataclasses, then catches what would crash the trainer at startup:
 env import/registration, reward-term parsing, env construction, one scripted episode graded end to end, dataset columns.
 Needs DATA_REPO (+ HF_TOKEN) in the job env for steps 3-4. Exits non-zero on any failure; prints G1 PRECHECK OK at the end.
+
+Usage: config_check.py <config.yaml> [--key=value ...]   (the SAME extra args the trainer gets are parsed here)
+Network-group mode (HF_NETWORK_GROUP_PREFIX set, or SB_NETWORK_GROUP=1): the effective rollout server URL must not be
+localhost, and the online-only --vllm_server_host/--vllm_server_port must not be used (the env arm ignores them).
+Served-vLLM facts the offline checks compare against: SERVED_MODEL, VLLM_MAX_MODEL_LEN (default 16384).
 """
 import sys
 from trl import GRPOConfig
@@ -60,6 +65,31 @@ def step(name):
 ENV_CONFIG = env.to_env_config()
 DATA_ROOT = Path(ENV_CONFIG["data_root"])
 STATE: dict = {}
+
+
+@step("0. rollout server URL / weight-sync address (network-group safety)")
+def _():
+    from urllib.parse import urlparse
+
+    in_ng = bool(os.environ.get("HF_NETWORK_GROUP_PREFIX")) or os.environ.get("SB_NETWORK_GROUP") == "1"
+    urls = async_cfg.get_server_urls()
+    print("  effective rollout server URL(s):", urls, "| network group mode:", in_ng)
+    online_only = {k: values[k] for k in ("vllm_server_host", "vllm_server_port") if values.get(k) not in (None, "")}
+    if online_only:
+        print(f"  note: {online_only} set; the environmental arm ignores these (it reads rollout_server_url)")
+    loopback = ("localhost", "127.", "0.0.0.0", "::1", "[::1]")
+    bad = [u for u in urls if (urlparse(u).hostname or "").startswith(loopback)]
+    if in_ng:
+        assert not bad, (f"rollout server URL(s) {bad} are localhost but the trainer runs in a network group: pass "
+                         f"--rollout_server_url=http://<prefix>vllm:8000 (NOT --vllm_server_host/--vllm_server_port, "
+                         f"which only the online GRPO arm reads)")
+        for cfg_ in async_cfg.rollout_server_configs or []:
+            gh = cfg_.get("group_host")
+            assert not gh or not str(gh).startswith(loopback), f"group_host {gh!r} is loopback; the vLLM job cannot dial it"
+        print("  ok: no loopback server URL. Weight-sync address (VLLM_GROUP_HOST):",
+              os.environ.get("VLLM_GROUP_HOST", "<unset here; the trainer job sets it to its own IP on the route to vllm>"))
+    elif bad:
+        print("  note: localhost URL is fine only when vLLM runs in the same container/host")
 
 
 @step("1. import sensorbench.env (whitecircle.install + register_environment)")
@@ -201,6 +231,57 @@ def _():
     pacer = wc.get_pacer()
     assert 0 < pacer.rate <= 5, f"pacer rate {pacer.rate} outside (0, 5] events/s"
     print("  pacer events/s:", pacer.rate, "| real WHITECIRCLE_API_KEY present in job env:", had_key, "| network call: skipped")
+
+
+
+@step("7. offline replicas of the trainer's rollout-server preflight (tokenizer + template + window; no server)")
+def _():
+    import importlib.util
+
+    from transformers import AutoTokenizer
+
+    from halo.environments.registry import build_environment
+
+    root = next(r for r in (Path.cwd(), Path("/workspace"), Path(__file__).resolve().parents[3])
+                if (r / "scripts" / "training" / "grpo" / "environmental.py").exists())
+    spec = importlib.util.spec_from_file_location("sb_halo_env_script", root / "scripts" / "training" / "grpo" / "environmental.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # defines functions only; main() runs under __main__ only
+
+    served_model = os.environ.get("SERVED_MODEL", "")
+    if served_model:
+        assert served_model == args.model_name_or_path, (
+            f"vLLM serves {served_model!r} but the trainer model is {args.model_name_or_path!r}")
+        print("  served model == trainer model:", served_model)
+    window = int(os.environ.get("VLLM_MAX_MODEL_LEN", "16384"))
+    tok = AutoTokenizer.from_pretrained(args.model_name_or_path)
+    try:
+        e = build_environment(env.environment_type, ENV_CONFIG)
+    except Exception as exc:  # noqa: BLE001
+        if "ray" in repr(exc).lower() or "cuda" in repr(exc).lower():
+            print(f"  SKIPPED (needs Ray/CUDA): {exc}")
+            return
+        raise
+    try:
+        mod.verify_rollout_template(async_cfg, e, tok, ())  # thinking-off template, effort levels, carried reasoning
+        print("  verify_rollout_template: ok (rollout_thinking =", async_cfg.rollout_thinking, ")")
+        kwargs = mod.probe_template_kwargs(async_cfg, e)
+        tools = e.get_tools_schema() if not e.TOOLS_ARRIVE_ON_RESET else None
+        sends_tools = bool(tools) or e.TOOLS_ARRIVE_ON_RESET
+        print("  tools sent to server:", sends_tools, "-> vLLM needs --enable-auto-tool-choice + --tool-call-parser (set in env_grpo_ng.sh)")
+        msgs = ([{"role": "system", "content": e.system_prompt}] if e.system_prompt else []) + [{"role": "user", "content": ""}]
+        text = tok.apply_chat_template(msgs, tools=tools, tokenize=False, add_generation_prompt=True, **kwargs)
+        overhead = len(tok(text, add_special_tokens=False)["input_ids"])
+        single = (args.max_prompt_length or 0) + overhead + async_cfg.rollout_max_tokens
+        worst = (args.max_prompt_length or 0) + overhead + mod.worst_case_generation(async_cfg, e.max_turns)
+        print(f"  prompt overhead {overhead} tok | single turn {single} | worst-case trajectory {worst} | served window {window}")
+        assert single <= window, f"one turn ({single}) exceeds vLLM --max-model-len ({window}): the trainer preflight refuses"
+        if worst > window:
+            print(f"  WARN: worst-case trajectory {worst} > window {window} (preflight only warns)")
+        print("  NOT replicable offline: /server_info image identity + VLLM_HALO_PATCHES, moe backend, logprobs-mode, "
+              "return-tokens-as-token-ids, strict-tool-calling env, server chat-template identity, NCCL rendezvous, generation-rate probe")
+    finally:
+        e.close()
 
 
 if FAILS:

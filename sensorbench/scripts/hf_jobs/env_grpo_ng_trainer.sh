@@ -12,6 +12,24 @@ hf download "${DATA_REPO:?}" --repo-type dataset --local-dir "$DATA" >/dev/null
 tar -xf "$DATA/files.tar" -C "$DATA"
 chown -R root:root "$DATA"; chmod -R go-rwx "$DATA"   # the uidjail user must not read answers/CSVs
 
+# Environmental GRPO reads rollout_server_url (NOT the online-arm vllm_server_host/port, which it ignores).
+SERVER_URL="http://${VLLM_HOST}:8000"
+# Weight-transfer rendezvous: the vLLM job dials back to THIS job at group_host:group_port (rollout_group_port, 51216).
+# Halo resolves a name once to IPv4 and refuses loopback, so use our own IP on the route to the vllm alias (what Halo
+# would pick by default), set explicitly, logged, and failing fast if it resolves to loopback. Jobs in a group reach
+# each other on any port. Override with VLLM_GROUP_HOST to force an address.
+if [ -z "${VLLM_GROUP_HOST:-}" ]; then
+  VLLM_GROUP_HOST="$(python3 - "$VLLM_HOST" <<'PY'
+import socket, sys
+ip = socket.gethostbyname(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect((ip, 8000)); print(s.getsockname()[0])
+PY
+)" || VLLM_GROUP_HOST="$(hostname -i | awk '{print $1}')"
+fi
+case "$VLLM_GROUP_HOST" in ""|127.*|0.0.0.0) echo "bad weight-sync address '$VLLM_GROUP_HOST'"; exit 1;; esac
+export VLLM_GROUP_HOST
+echo "rollout_server_url=$SERVER_URL  weight-sync group_host=$VLLM_GROUP_HOST (this job; alias ${HF_NETWORK_GROUP_PREFIX}trainer) port=51216"
+
 echo "waiting for http://${VLLM_HOST}:8000/health (max ${WAIT_MAX_S}s)"
 start=$SECONDS
 until curl -sf "http://${VLLM_HOST}:8000/health" >/dev/null; do
@@ -25,4 +43,4 @@ echo "vLLM up after $((SECONDS - start))s"
 cd /workspace
 DIST_NCCL_TIMEOUT_MINUTES=60 \
   torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py "$CFG" \
-    --vllm_server_host="$VLLM_HOST" --vllm_server_port=8000 "$@"
+    --rollout_server_url="$SERVER_URL" --rollout_group_port=51216 "$@"
