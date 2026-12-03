@@ -5,6 +5,7 @@
 #   IMAGE (trainer), VLLM_IMAGE, ATTN (trainer attention; default sdpa on rtx-pro-6000), VLLM_UTIL (--gpu-memory-utilization),
 #   MAX_STEPS (passes --max_steps, e.g. 2 for a compatibility test), CONFIG (config path; the first argument wins over it).
 # Usage: [DRY_RUN=1] env_grpo_ng.sh [config relative to repo root] [halo args...]
+# SCHED_MAX_MIN (default 8): cancel both jobs if either is still SCHEDULING after that long. Launch output: LAUNCH_LOG.
 # Cost control: cancels the vLLM job as soon as the trainer is terminal, or on Ctrl-C/TERM, or if vLLM dies first.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
@@ -64,7 +65,17 @@ cancel_all() {
 }
 trap 'echo "interrupted"; cancel_all; exit 130' INT TERM
 
-launch() { "$@" 2>&1 | grep -Eo '[0-9a-f]{24}' | head -1; }
+LAUNCH_LOG="${LAUNCH_LOG:-$RUNS/${TAG}_launch.log}"
+# Full `hf jobs run` output goes to LAUNCH_LOG. Only an `id=<24 hex>` / `id: <24 hex>` line is accepted as a job id (never any
+# other hex string in an error message); otherwise print the output and fail (caller cancels whatever already launched).
+launch() { # name cmd...
+  local name="$1" out id; shift
+  out="$("$@" 2>&1)" || true
+  { echo "=== $(date -u +%FT%TZ) launch $name"; printf '%s\n' "$out"; } >> "$LAUNCH_LOG"
+  id="$(printf '%s\n' "$out" | grep -Eio '(^|[^[:alnum:]_])id[=:][[:space:]]*[0-9a-f]{24}\b' | grep -Eo '[0-9a-f]{24}' | head -1)"
+  if [ -z "$id" ]; then echo "launch of $name failed, no id= line in output (full output in $LAUNCH_LOG):" >&2; printf '%s\n' "$out" | sed 's/^/  | /' >&2; return 1; fi
+  echo "$id"
+}
 register() { # id what flavor rate timeout_min log
   python3 - "$RUNS/jobs.json" "$1" "$2" "$3" "$5" "$4" "$6" <<'PY'
 import sys,json,datetime
@@ -77,15 +88,16 @@ json.dump(d,open(p,"w"),indent=1)
 PY
 }
 
-VID=$(launch "${VLLM_CMD[@]}") || true
+VID=$(launch vllm "${VLLM_CMD[@]}") || true
 [ -n "$VID" ] || { echo "vLLM launch failed"; exit 1; }
 register "$VID" "G1 env-GRPO smoke: vLLM rollout server (network group)" "$VLLM_FLAVOR" "$VLLM_RATE" "$VLLM_MIN" "runs/${TAG}_vllm.log"
 echo "vLLM job:    $VID"
-TID=$(launch "${TRAIN_CMD[@]}") || true
+TID=$(launch trainer "${TRAIN_CMD[@]}") || true
 [ -n "$TID" ] || { echo "trainer launch failed; cancelling vLLM"; cancel_all; exit 1; }
 register "$TID" "G1 env-GRPO smoke: trainer (network group)" "$TRAINER_FLAVOR" "$TRAINER_RATE" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
 echo "trainer job: $TID"
 
+SCHED_MAX_MIN="${SCHED_MAX_MIN:-8}"; T0=$SECONDS
 RC=0; bad=0
 while :; do
   sleep 30
@@ -94,6 +106,9 @@ while :; do
   if [ "$ts" = ERR ] || [ "$vs" = ERR ]; then
     bad=$((bad+1)); if [ $bad -ge 10 ]; then echo "cannot inspect jobs; cancelling"; RC=2; break; fi
   else bad=0; fi
+  if { [ "$ts" = SCHEDULING ] || [ "$vs" = SCHEDULING ]; } && [ $((SECONDS - T0)) -ge $((SCHED_MAX_MIN * 60)) ]; then
+    echo "SCHEDULING GUARD: still waiting after ${SCHED_MAX_MIN} min (trainer=$ts vllm=$vs); cancelling both so one job is not paid for while the other waits"; RC=3; break
+  fi
   if terminal "$ts"; then [ "$ts" = COMPLETED ] || RC=1; break; fi
   if terminal "$vs"; then echo "vLLM ended first; cancelling trainer"; RC=1; break; fi
 done
