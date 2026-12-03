@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Env GRPO as an HF Jobs network group: 1 vLLM server job (alias "vllm") + 1 trainer job, both h200.
+# Usage: [DRY_RUN=1] env_grpo_ng.sh [config relative to repo root] [halo args...]
+# Cost control: cancels the vLLM job as soon as the trainer is terminal, or on Ctrl-C/TERM, or if vLLM dies first.
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+CFG="${1:-examples/grpo/environmental/sensorbench/qwen3-4b-sensorbench-smoke.yaml}"; shift || true
+GROUP="${GROUP:-sb-grpo}"
+TRAINER_MIN="${TRAINER_MIN:-60}"; VLLM_MIN="${VLLM_MIN:-65}"
+FLAVOR="${FLAVOR:-h200}"; RATE="${RATE_USD_H:-5}"
+VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
+MODEL="${MODEL:-Qwen/Qwen3-4B-Instruct-2507}"
+RUNS=/home/zeek/Project/slop/white/runs
+TAG="${TAG:-g1_env_grpo_smoke}"
+MAXCOST=$(python3 -c "print(round(($TRAINER_MIN+$VLLM_MIN)/60*$RATE,1))")
+
+VLLM_CMD=(hf jobs run --detach --name "${TAG}-vllm" --flavor "$FLAVOR" --timeout "${VLLM_MIN}m"
+  --network-group "$GROUP" --network-alias vllm -e VLLM_SERVER_DEV_MODE=1 --secrets HF_TOKEN
+  "$VLLM_IMAGE" -- vllm serve "$MODEL" --port 8000 --dtype auto
+  --weight-transfer-config '{"backend":"nccl"}' --return-tokens-as-token-ids
+  --logprobs-mode processed_logprobs --enable-prefix-caching
+  --enable-auto-tool-choice --tool-call-parser hermes
+  --max-model-len 16384 --gpu-memory-utilization 0.85)
+TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$FLAVOR" --timeout "${TRAINER_MIN}m"
+  --network-group "$GROUP" --secrets HF_TOKEN
+  -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
+  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  -v "$HERE:/jobs:ro" "$IMAGE" --
+  bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "$@")
+
+echo "MAX COST: (${TRAINER_MIN}+${VLLM_MIN})/60 x \$${RATE}/h = ~\$${MAXCOST} (two ${FLAVOR} jobs, group ${GROUP})"
+if [ "${DRY_RUN:-0}" = 1 ]; then
+  echo "DRY RUN, nothing launched. Commands (token passed by name only, never printed):"
+  echo "# vLLM:";    printf '%q ' "${VLLM_CMD[@]}"; echo
+  echo "# trainer:"; printf '%q ' "${TRAIN_CMD[@]}"; echo
+  exit 0
+fi
+
+VID=""; TID=""
+stage() { # job id -> stage string, or ERR
+  hf jobs inspect "$1" --json 2>/dev/null | python3 -c '
+import sys,json
+d=json.load(sys.stdin); d=d[0] if isinstance(d,list) else d
+s=d.get("status",{}); print((s.get("stage") if isinstance(s,dict) else s) or "UNKNOWN")' 2>/dev/null || echo ERR
+}
+terminal() { case "$1" in COMPLETED|ERROR|CANCELED|CANCELLED|DELETED|TIMEOUT|FAILED) return 0;; *) return 1;; esac; }
+cancel_all() {
+  for j in "$TID" "$VID"; do
+    if [ -n "$j" ]; then
+      if hf jobs cancel "$j" >/dev/null 2>&1; then echo "cancel sent: $j"; else echo "cancel (already ended?): $j"; fi
+    fi
+  done
+}
+trap 'echo "interrupted"; cancel_all; exit 130' INT TERM
+
+launch() { "$@" 2>&1 | grep -Eo '[0-9a-f]{24}' | head -1; }
+register() { # id what timeout_min log
+  python3 - "$RUNS/jobs.json" "$1" "$2" "$FLAVOR" "$3" "$RATE" "$4" <<'PY'
+import sys,json,datetime
+p,jid,what,flv,tmo,rate,log=sys.argv[1:]
+try: d=json.load(open(p))
+except Exception: d=[]
+d.append(dict(job_id=jid,what=what,task="G1",flavor=flv,timeout_min=int(tmo),cost_cap_usd=round(int(tmo)/60*float(rate),2),
+  started_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),log=log))
+json.dump(d,open(p,"w"),indent=1)
+PY
+}
+
+VID=$(launch "${VLLM_CMD[@]}") || true
+[ -n "$VID" ] || { echo "vLLM launch failed"; exit 1; }
+register "$VID" "G1 env-GRPO smoke: vLLM rollout server (network group)" "$VLLM_MIN" "runs/${TAG}_vllm.log"
+echo "vLLM job:    $VID"
+TID=$(launch "${TRAIN_CMD[@]}") || true
+[ -n "$TID" ] || { echo "trainer launch failed; cancelling vLLM"; cancel_all; exit 1; }
+register "$TID" "G1 env-GRPO smoke: trainer (network group)" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
+echo "trainer job: $TID"
+
+RC=0; bad=0
+while :; do
+  sleep 30
+  ts=$(stage "$TID"); vs=$(stage "$VID")
+  echo "$(date -u +%H:%M:%S) trainer=$ts vllm=$vs"
+  if [ "$ts" = ERR ] || [ "$vs" = ERR ]; then
+    bad=$((bad+1)); if [ $bad -ge 10 ]; then echo "cannot inspect jobs; cancelling"; RC=2; break; fi
+  else bad=0; fi
+  if terminal "$ts"; then [ "$ts" = COMPLETED ] || RC=1; break; fi
+  if terminal "$vs"; then echo "vLLM ended first; cancelling trainer"; RC=1; break; fi
+done
+cancel_all
+sleep 5
+hf jobs logs "$VID" > "$RUNS/${TAG}_vllm.log" 2>&1 || true
+hf jobs logs "$TID" > "$RUNS/${TAG}_trainer.log" 2>&1 || true
+echo "logs: $RUNS/${TAG}_{vllm,trainer}.log  (rc=$RC). Now run: hf jobs ps (must be empty); record real cost in runs/spend.json"
+exit $RC
