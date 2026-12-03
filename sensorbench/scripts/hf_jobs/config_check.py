@@ -242,9 +242,11 @@ def _():
 
     from halo.environments.registry import build_environment
 
-    root = next(r for r in (Path.cwd(), Path("/workspace"), Path(__file__).resolve().parents[3])
-                if (r / "scripts" / "training" / "grpo" / "environmental.py").exists())
-    spec = importlib.util.spec_from_file_location("sb_halo_env_script", root / "scripts" / "training" / "grpo" / "environmental.py")
+    target = Path("scripts/training/grpo/environmental.py")
+    candidates = [Path("/workspace"), Path.cwd(), *Path(__file__).resolve().parents]
+    root = next((r for r in candidates if (r / target).exists()), None)
+    assert root is not None, f"cannot find {target} under /workspace, cwd or any parent of {__file__}"
+    spec = importlib.util.spec_from_file_location("sb_halo_env_script", root / target)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # defines functions only; main() runs under __main__ only
 
