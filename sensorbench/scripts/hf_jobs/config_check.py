@@ -27,7 +27,7 @@ for _k in ("bf16", "fp16", "tf32", "bf16_full_eval", "fp16_full_eval", "torch_co
         values[_k] = False
 values["use_cpu"] = True
 out = parser.parse_dict(values)
-args, env, async_cfg, grpo = out[0], out[1], out[2], out[3]
+args, env, async_cfg, grpo, model_args = out[0], out[1], out[2], out[3], out[4]
 print("CONFIG OK")
 for k in ("seed", "push_to_hub", "hub_model_id", "hub_private_repo", "save_strategy", "save_steps", "max_steps", "num_generations",
           "per_device_train_batch_size", "gradient_accumulation_steps", "report_to"):
@@ -252,11 +252,11 @@ def _():
 
     served_model = os.environ.get("SERVED_MODEL", "")
     if served_model:
-        assert served_model == args.model_name_or_path, (
-            f"vLLM serves {served_model!r} but the trainer model is {args.model_name_or_path!r}")
+        assert served_model == model_args.model_name_or_path, (
+            f"vLLM serves {served_model!r} but the trainer model is {model_args.model_name_or_path!r}")
         print("  served model == trainer model:", served_model)
     window = int(os.environ.get("VLLM_MAX_MODEL_LEN", "16384"))
-    tok = AutoTokenizer.from_pretrained(args.model_name_or_path)
+    tok = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
     try:
         e = build_environment(env.environment_type, ENV_CONFIG)
     except Exception as exc:  # noqa: BLE001
@@ -274,8 +274,8 @@ def _():
         msgs = ([{"role": "system", "content": e.system_prompt}] if e.system_prompt else []) + [{"role": "user", "content": ""}]
         text = tok.apply_chat_template(msgs, tools=tools, tokenize=False, add_generation_prompt=True, **kwargs)
         overhead = len(tok(text, add_special_tokens=False)["input_ids"])
-        single = (args.max_prompt_length or 0) + overhead + async_cfg.rollout_max_tokens
-        worst = (args.max_prompt_length or 0) + overhead + mod.worst_case_generation(async_cfg, e.max_turns)
+        single = (getattr(grpo, "max_prompt_length", None) or getattr(args, "max_prompt_length", None) or 0) + overhead + async_cfg.rollout_max_tokens
+        worst = (getattr(grpo, "max_prompt_length", None) or getattr(args, "max_prompt_length", None) or 0) + overhead + mod.worst_case_generation(async_cfg, e.max_turns)
         print(f"  prompt overhead {overhead} tok | single turn {single} | worst-case trajectory {worst} | served window {window}")
         assert single <= window, f"one turn ({single}) exceeds vLLM --max-model-len ({window}): the trainer preflight refuses"
         if worst > window:
