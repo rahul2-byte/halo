@@ -1,0 +1,71 @@
+# SMOKE (Gate G1): 5 steps, 8 prompts x 4 generations, run by sensorbench/scripts/hf_jobs/env_grpo.sh on h200x2.
+# Launch (>=2 GPUs: 1 trainer + 1 vLLM). vLLM must run with:
+#   --return-tokens-as-token-ids --enable-auto-tool-choice --tool-call-parser hermes
+# (Dockerfile.vllm / docker-compose.vllm.yml default to hermes; confirm Qwen3-4B-Instruct-2507 emits <tool_call> JSON.)
+#   PYTHONPATH=. torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py <this file>
+
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+attn_implementation: flash_attention_2
+
+environment_type: sensorbench
+max_turns: 8
+environment_kwargs:
+  data_root: /workspace/data/sensorbench  # directory holding files/ (CSV payloads referenced by each row's `files`)
+  # auto = Halo bubblewrap -> own bwrap -> uidjail (root, e.g. HF Jobs: no user namespaces) -> unconfined; each probed.
+  # With uidjail, data_root (+ protect_paths) are chmod'ed 0700/0600 at env init; list the dataset file(s) here too.
+  sandbox_backend: auto
+  protect_paths: [/workspace/data/sensorbench/train.parquet]
+  code_timeout: 10
+  memory_limit_mb: 1024
+  # tool_error_penalty: 0.0            # default 0.0; keep small (<=0.05) if used
+
+rewards:
+  - source: environment                # exact-match objective -> reward/objective
+    weight: 1.0
+  # - source: whitecircle              # TODO fill from `whitehalo run create-whitecircle-policies` output
+  #   name: antihack
+  #   weight: 0.4
+  #   view: full
+  #   policies: [POLICY_ID_FALSE_SUCCESS, POLICY_ID_FABRICATED_OUTPUT, POLICY_ID_TAMPERING]
+
+# Dataset rows: prompt, answer, files, id, template. Arrow needs uniform types, so store `answer` and `files`
+# as JSON strings (the env decodes them).
+dataset:
+- /workspace/data/sensorbench/train.parquet
+prompt_field: prompt
+answer_field: answer
+context_fields: [files, id, template]
+
+rollout_actor_budget: 64
+rollout_temperature: 0.7
+rollout_max_tokens: 2048
+rollout_thinking: false                # Instruct-2507 has no thinking mode
+
+num_generations: 4
+max_steps: 5
+seed: 42
+beta: 0.01
+epsilon: 0.2
+scale_rewards: batch
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 8
+gradient_accumulation_steps: 8   # 4 x 8 = 32 rows = 8 prompts x 4 generations
+num_train_epochs: 1.0
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 1
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+output_dir: /workspace/out/sensorbench-smoke
+eval_strategy: "no"
+save_strategy: steps                   # the WhiteCircle recipes use "no" - we need checkpoints
+save_steps: 5
+save_total_limit: 3
+save_only_model: true
+logging_steps: 1
+report_to: none
+log_completions: true
+push_to_hub: true
+hub_model_id: rahulsingh22/sensorbench-smoke-grpo
+hub_private_repo: true
