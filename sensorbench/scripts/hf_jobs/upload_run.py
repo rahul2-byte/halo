@@ -1,0 +1,54 @@
+"""Keep an eval run: print the first 3 trajectories to stdout and upload the run dir to a PRIVATE dataset repo.
+
+    python upload_run.py <out_dir> <model_id>
+
+Never raises (best effort, always exit 0). Trajectories contain gold answers, so a public repo is refused.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO = "rahulsingh22/sensorbench-runs"
+
+
+def main() -> None:
+    out, model = Path(sys.argv[1]), sys.argv[2]
+    traj = out / "trajectories.jsonl"
+    if traj.exists():
+        for i, line in enumerate(traj.read_text().splitlines()[:3]):
+            try:
+                t = json.loads(line)
+                head = {k: t.get(k) for k in ("id", "template", "tier", "objective", "format_ok", "n_tool_calls", "n_errors", "gold")}
+                body = json.dumps(head, default=str) + "\n" + json.dumps(t.get("messages"), default=str, ensure_ascii=False)
+            except Exception as exc:  # noqa: BLE001
+                body = f"unparseable: {exc}"
+            print(f"[traj {i}] {body[:3000]}", flush=True)
+    else:
+        print("[upload_run] no trajectories.jsonl (run died early)", flush=True)
+    try:
+        from huggingface_hub import HfApi
+        api = HfApi(token=os.environ["HF_TOKEN"])
+        api.create_repo(REPO, repo_type="dataset", private=True, exist_ok=True)
+        if not api.repo_info(REPO, repo_type="dataset").private:
+            print(f"[upload_run] REFUSING upload: {REPO} is public", flush=True)
+            return
+        stage = Path(tempfile.mkdtemp())
+        for name in ("trajectories.jsonl", "result.json"):
+            if (out / name).exists():
+                shutil.copy(out / name, stage / name)
+        log = out / "vllm.log"
+        if log.exists():
+            (stage / "vllm.log.tail").write_text("\n".join(log.read_text(errors="replace").splitlines()[-300:]))
+        path = f"eval/{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{model.split('/')[-1]}"
+        api.upload_folder(folder_path=str(stage), path_in_repo=path, repo_id=REPO, repo_type="dataset")
+        print(f"[upload_run] uploaded to dataset {REPO} at {path}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[upload_run] upload failed: {type(exc).__name__}: {exc}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

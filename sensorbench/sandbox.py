@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_MEMORY_MB = 1024
 MAX_OUTPUT_CHARS = 4000
+NO_OUTPUT_TEXT = "(no output — use print() to show values)"  # single source: RunResult.render feeds eval, teacher and Halo env
 
 
 class SandboxInfraError(RuntimeError):
@@ -48,7 +49,7 @@ class RunResult:
         parts = [p.rstrip("\n") for p in (self.stdout, self.stderr) if p and p.strip()]
         if self.timed_out:
             parts.append(f"Execution exceeded the {self.timeout:g} s time limit and was killed.")
-        text = "\n".join(parts) or "(no output)"
+        text = "\n".join(parts) or NO_OUTPUT_TEXT
         return truncate(text, limit)
 
 

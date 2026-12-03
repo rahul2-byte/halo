@@ -82,3 +82,14 @@ def test_stats():
     msgs = [{"role": "assistant", "content": "", "tool_calls": [{}, {}]}, {"role": "tool", "content": "Error: x"},
             {"role": "tool", "content": "ok"}]
     assert episode_stats(msgs) == {"n_tool_calls": 2, "n_errors": 1}
+
+
+def test_unit_aliases_m3h_mms():
+    ans = {"value": 12.5, "type": "float", "unit": "m3/h"}
+    for u in ("m3/h", "m\u00b3/h", "m^3/h", "M3/H", "m3/hr"):
+        assert grade({"value": 12.5, "unit": u}, ans) == 1.0
+    assert grade({"value": 12.5, "unit": "kPa"}, ans) == 0.0
+    ans2 = {"value": 3.0, "type": "float", "unit": "mm/s"}
+    for u in ("mm/s", "mm/sec", "MM/S"):
+        assert grade({"value": 3.0, "unit": u}, ans2) == 1.0
+    assert grade({"value": 3.0, "unit": "m/s"}, ans2) == 0.0

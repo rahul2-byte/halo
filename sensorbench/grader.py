@@ -23,6 +23,8 @@ _UNIT_ALIASES = {
     "min": "min", "mins": "min", "minute": "min", "minutes": "min",
     "s": "s", "sec": "s", "secs": "s", "second": "s", "seconds": "s",
     "m/s": "m/s", "mps": "m/s",
+    "m3/h": "m3/h", "m³/h": "m3/h", "m^3/h": "m3/h", "m3/hr": "m3/h", "m³/hr": "m3/h",
+    "mm/s": "mm/s", "mm/sec": "mm/s", "mms": "mm/s",
     "bar": "bar", "kpa": "kpa", "pa": "pa", "psi": "psi", "hpa": "hpa",
     "v": "v", "volt": "v", "volts": "v", "a": "a", "amp": "a", "amps": "a",
     "l/min": "l/min", "lpm": "l/min", "m3": "m3", "m³": "m3",

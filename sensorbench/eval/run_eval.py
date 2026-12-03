@@ -212,6 +212,27 @@ async def run_all(args, items: list[dict], sandbox) -> tuple[list[dict], list[di
     return [r for r, _ in results], [t for _, ts in results for t in ts]
 
 
+def sandbox_selfcheck(sandbox, items: list[dict], data_root) -> tuple[bool, str]:
+    """Episode-free probe: import pandas, read one data file of the first item, print its shape. Returns (ok, message)."""
+    from sensorbench.env import load_task_files
+    t0 = time.time()
+    try:
+        files = load_task_files(items[0].get("files"), data_root) if items else {}
+        name = next(iter(files), None)
+        code = "import pandas as pd\nprint('pandas', pd.__version__)\n"
+        if name:
+            code += f"print({name!r}, pd.read_csv({name!r}).shape)\n"
+        session = sandbox.open_session(files)
+        try:
+            res = session.run(code, timeout=60.0)
+        finally:
+            session.close()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc} ({time.time()-t0:.1f}s)"
+    ok = res.ok and "(" in res.stdout and (name is None or name in res.stdout)
+    return ok, f"{res.render()!r} rc={res.returncode} timed_out={res.timed_out} ({time.time()-t0:.1f}s)"
+
+
 def load_items(path: Path, n: int | None) -> list[dict]:
     items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
     return items[:n] if n else items
@@ -248,6 +269,13 @@ def main(argv=None) -> dict:
     print(f"[eval] model={args.model} items={len(items)} seeds={args.seeds_list} sandbox={backend}", flush=True)
     if backend == "uidjail" and os.geteuid() == 0:
         harden_paths(data_root)  # jail uid must not read other items' CSVs / answers
+
+    ok, msg = sandbox_selfcheck(sandbox, items, data_root)
+    print(f"[eval] sandbox self-check {'OK' if ok else 'FAILED'}: {msg}", flush=True)
+    if not ok:
+        sandbox.close()
+        print("[eval] aborting before any model request: the sandbox is broken", file=sys.stderr, flush=True)
+        sys.exit(3)
 
     records, trajs = asyncio.run(run_all(args, items, sandbox))
     sandbox.close()
