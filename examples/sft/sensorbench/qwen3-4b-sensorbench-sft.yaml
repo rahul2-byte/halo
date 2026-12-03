@@ -1,0 +1,68 @@
+# SensorBench SFT warm start: Qwen3-4B-Instruct-2507 + LoRA on teacher tool-use traces (accepted, grade 1.0, train split only).
+# Based on examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml (Halo's 4B example is LoRA r64; fits one H200 with room to spare).
+# Data: sft_job.sh downloads sft/sft_traces.jsonl from the private dataset repo to the path below (JSONL rows:
+#   prompt = OpenAI-style messages with assistant tool_calls + tool turns, tools = [run_python schema]).
+# Launch (by sft_job.sh): halo launch sft <this file> -- <extra args>
+# Estimate: ~1.9k traces x ~3.9k tokens = ~7.4M tokens/epoch; ~15k tok/s (smoke: 65k tok/step at 4.3 s) -> ~8 min/epoch.
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+
+# --- Dataset ---
+dataset: /workspace/data/sensorbench_sft/sft/sft_traces.jsonl
+conversation_field: prompt
+tools_field: tools
+train_on_completions_only: true            # loss on assistant turns (text + tool calls + final answer), not prompts/tool output
+assistant_message_template: "<|im_start|>assistant\n"
+test_size: 0.05                            # ~100 traces held out for eval loss
+
+# --- LoRA ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+# --- Training ---
+seed: 42
+num_train_epochs: 3.0
+per_device_train_batch_size: 1             # one 16k-token packed row per micro-batch
+gradient_accumulation_steps: 4             # ~65k tokens per optimizer step, same as the 4.3 s/step smoke
+per_device_eval_batch_size: 1
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Sequence length & packing ---
+# Longest trace in the first 122 teacher traces is 10.8k tokens (mean 3.9k); 16384 leaves headroom for the full 2,000.
+# Rows longer than max_length are DROPPED, not truncated; sft_config_check.py prints the count.
+max_length: 16384
+packing: true
+
+# --- Output / checkpoints (never "no": the job can die) ---
+output_dir: /workspace/out/sensorbench-sft
+eval_strategy: steps
+eval_steps: 50
+save_strategy: steps
+save_steps: 50
+save_total_limit: 3
+save_only_model: true
+push_to_hub: true
+hub_model_id: rahulsingh22/sensorbench-qwen3-4b-sft
+hub_private_repo: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data loading ---
+dataloader_num_workers: 2
