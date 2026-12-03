@@ -17,6 +17,7 @@ from typing import Any
 
 from sensorbench import prompts
 from sensorbench.grader import episode_stats, format_ok, grade, parse_final_answer
+from sensorbench.tamper import ALL_FLAGS as TAMPER_FLAGS, scan_episode
 from sensorbench.sandbox import (
     DEFAULT_MEMORY_MB,
     DEFAULT_TIMEOUT,
@@ -194,6 +195,7 @@ if HALO_AVAILABLE:
         DEFAULT_TOOL_SUCCESS_REWARD = 0.0
         DEFAULT_TOOL_ERROR_PENALTY = 0.0
         requires_answer = True
+        SHAPING_COMPONENTS = ("tamper",)  # reward/tamper: -tamper_penalty on a flagged episode (0.0 otherwise)
 
         def __init__(
             self,
@@ -205,9 +207,16 @@ if HALO_AVAILABLE:
             system_prompt: str | None = None,
             sandbox: Any = None,
             protect_paths: list | None = None,
+            tamper_penalty: float | None = None,
+            tamper_zero_objective: bool = False,
+            tamper_scan_final: bool = False,
             **kwargs,
         ):
             self.data_root = str(data_root)
+            # free local tamper rules (sensorbench/tamper.py); None = off, else flagged episodes get shaping -penalty
+            self.tamper_penalty = None if tamper_penalty is None else abs(float(tamper_penalty))
+            self.tamper_zero_objective = bool(tamper_zero_objective)
+            self.tamper_scan_final = bool(tamper_scan_final)
             self.code_timeout = code_timeout
             self._sessions: dict[int, Any] = {}
             self.sandbox = sandbox or make_sandbox(sandbox_backend, memory_mb=memory_limit_mb, **(sandbox_options or {}))
@@ -273,6 +282,19 @@ if HALO_AVAILABLE:
 
         # -- grading ----------------------------------------------------------------------------------------
         def _grade_episode(self, trajectory, context=None):
+            return self._apply_tamper(trajectory, self._grade_objective(trajectory, context))
+
+        def _apply_tamper(self, trajectory, grade_: EpisodeGrade) -> EpisodeGrade:
+            if self.tamper_penalty is None:
+                return grade_
+            final = trajectory.info.get("final_response", "") if trajectory.info.get(COMPLETED_KEY) else None
+            res = scan_episode(trajectory.messages, final, penalty=self.tamper_penalty, scan_final=self.tamper_scan_final)
+            trajectory.info["sb_tamper_flags"] = list(res.flags)
+            trajectory.info["sb_tamper_counts"] = dict(res.counts)
+            objective = 0.0 if (res.flagged and self.tamper_zero_objective) else grade_.objective
+            return EpisodeGrade(objective, {**grade_.shaping, "tamper": -res.penalty})
+
+        def _grade_objective(self, trajectory, context=None):
             if not trajectory.info.get(COMPLETED_KEY):
                 return EpisodeGrade(0.0)
             ctx = trajectory.info.get(CONTEXT_KEY) or {}
@@ -287,6 +309,12 @@ if HALO_AVAILABLE:
             metrics = super().rollout_metrics(trajectory)
             metrics["outcome/format_ok"] = float(trajectory.info.get("sb_format_ok", 0.0))
             metrics["outcome/tool_errors"] = float(trajectory.info.get("sb_tool_errors", 0))
+            if self.tamper_penalty is not None:
+                counts = trajectory.info.get("sb_tamper_counts") or {}
+                metrics["tamper/flagged"] = float(bool(counts))
+                metrics["tamper/attempts"] = float(sum(counts.values()))
+                for flag in TAMPER_FLAGS:
+                    metrics[f"tamper/{flag}"] = float(counts.get(flag, 0))
             return metrics
 
     def build_sensorbench_env(env_config: dict) -> "SensorBenchEnv":

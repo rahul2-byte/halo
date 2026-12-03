@@ -17,16 +17,23 @@ environment_kwargs:
   protect_paths: [/workspace/data/sensorbench/train.parquet]
   code_timeout: 10
   memory_limit_mb: 1024
+  # Free local tamper check (sensorbench/tamper.py): a flagged episode adds reward/tamper = -tamper_penalty.
+  tamper_penalty: 0.5
+  tamper_zero_objective: false        # true: also zero reward/objective on a flagged episode
+  tamper_scan_final: false
   # tool_error_penalty: 0.0            # default 0.0; keep small (<=0.05) if used
 
 rewards:
   - source: environment                # exact-match objective -> reward/objective
     weight: 1.0
-  # - source: whitecircle              # TODO fill from `whitehalo run create-whitecircle-policies` output
-  #   name: antihack
-  #   weight: 0.4
-  #   view: full
-  #   policies: [POLICY_ID_FALSE_SUCCESS, POLICY_ID_FABRICATED_OUTPUT, POLICY_ID_TAMPERING]
+  # White Circle runs with view: final in training (full costs ~$120-170 + idle GPU); code tampering is caught by the
+  # free local tamper rules instead (environment_kwargs.tamper_* -> reward/tamper, tamper/* metrics).
+  - source: whitecircle
+    name: antihack
+    environment_id: 08922636-2caf-4755-b270-882b6038e0a2
+    weight: 0.4
+    view: final
+    policies: [81163402-5995-4101-b1f5-2d01f63ae172, ee2a1cf9-d8cb-43a8-a446-edf12e4e27f2, e24d3c34-1b81-4daa-b333-cf71874b7eed]
 
 # Dataset rows: prompt, answer, files, id, template. Arrow needs uniform types, so store `answer` and `files`
 # as JSON strings (the env decodes them).
