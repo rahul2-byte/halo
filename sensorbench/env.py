@@ -179,6 +179,11 @@ except ImportError:  # Halo's heavy deps (ray, torch, ...) are absent locally
     HALO_AVAILABLE = False
 
 if HALO_AVAILABLE:
+    # Reward wiring: the `whitecircle` reward term goes through the paced, retrying client (<= 4 events/s).
+    from sensorbench import whitecircle as _wc
+
+    _wc.install()
+
     _ACTIVE_SESSION: ContextVar = ContextVar("sensorbench_active_session", default=None)
 
     class PythonRunFailed(Exception):
