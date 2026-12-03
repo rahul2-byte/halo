@@ -13,7 +13,15 @@ from halo.configs.script_arguments import ModelArguments
 
 sys.argv = ["environmental.py", *sys.argv[1:]]
 parser = HaloArgumentParser((EnvironmentalGRPOScriptArguments, EnvironmentConfig, AsyncRolloutConfig, GRPOConfig, ModelArguments, ParallelismArguments))
-out = parser.parse_dict(parser.load_values())
+values = parser.load_values()
+# CPU-only check: report the real GPU-ish settings, then neutralize them for this parse only (yaml untouched).
+_GPU_KEYS = ("bf16", "fp16", "tf32", "bf16_full_eval", "fp16_full_eval", "torch_compile", "use_liger_kernel", "use_vllm")
+print("  real config values (before CPU overrides):", {k: values.get(k, "<unset>") for k in _GPU_KEYS + ("attn_implementation",)})
+for _k in ("bf16", "fp16", "tf32", "bf16_full_eval", "fp16_full_eval", "torch_compile"):
+    if _k in values:
+        values[_k] = False
+values["use_cpu"] = True
+out = parser.parse_dict(values)
 args, env, async_cfg, grpo = out[0], out[1], out[2], out[3]
 print("CONFIG OK")
 for k in ("seed", "push_to_hub", "hub_model_id", "hub_private_repo", "save_strategy", "save_steps", "max_steps", "num_generations",
