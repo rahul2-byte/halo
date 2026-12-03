@@ -173,3 +173,50 @@ def test_uidjail_root_checks(tmp_path, monkeypatch):
     finally:
         s.close()
     assert make_sandbox("auto").name  # probe chain works
+
+
+# ---- concurrency: many sandboxes at once must not run out of threads (EAGAIN) --------------------------------
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+from sensorbench.sandbox import _THREAD_ENV  # noqa: E402
+
+GROUPBY = ("import pandas as pd, numpy as np, os\n"
+           "df = pd.DataFrame({'k': np.arange(20000) % 7, 'v': np.arange(20000.0)})\n"
+           "g = df.groupby('k').v.agg(['mean', 'sum', 'max'])\n"
+           "print(len(g), os.environ.get('MALLOC_CONF'), os.environ.get('OMP_NUM_THREADS'))")
+
+
+def _run_many(backend, n=32):
+    def one(_):
+        s = backend.open_session(CSV)
+        try:
+            return s.run(GROUPBY, timeout=60)
+        finally:
+            s.close()
+
+    with ThreadPoolExecutor(n) as pool:
+        results = list(pool.map(one, range(n)))
+    for r in results:
+        text = r.stdout + r.stderr
+        assert "background thread creation failed" not in text and "Resource temporarily unavailable" not in text
+        assert r.ok, text
+        assert r.stdout.split() == ["7", "background_thread:false", "1"]
+
+
+def test_32_concurrent_pandas_sandboxes_no_eagain():
+    b = make_sandbox("auto")
+    try:
+        _run_many(b)
+    finally:
+        b.close()
+
+
+def test_thread_env_reaches_jail_env():
+    env = scrubbed_env("/w")
+    assert {k: env[k] for k in _THREAD_ENV} == _THREAD_ENV
+
+
+@root_only
+def test_uidjail_32_concurrent_no_eagain(tmp_path):
+    tmp_path.chmod(0o755)
+    _run_many(UidJailBackend(base=str(tmp_path / "jail")))

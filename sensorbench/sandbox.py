@@ -82,15 +82,27 @@ def _write_files(workdir: str, files: Mapping[str, bytes]) -> None:
             fh.write(data)
 
 
+# One thread per pool and no allocator background threads: every model snippet is single-threaded pandas work, and
+# under uidjail all sandboxes share one uid, so each extra thread counts against that uid's RLIMIT_NPROC. jemalloc
+# (pyarrow's bundled copy reads JE_ARROW_MALLOC_CONF; a system one reads MALLOC_CONF) otherwise starts a background
+# thread per arena and failed with EAGAIN ("arena 0 background thread creation failed (11)") on the 2026-12-03 runs.
+_THREAD_ENV = {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "MALLOC_CONF": "background_thread:false",
+    "JE_ARROW_MALLOC_CONF": "background_thread:false",
+    "ARROW_DEFAULT_MEMORY_POOL": "system",
+}
+
 _CHILD_ENV = {
     "PATH": "/usr/local/bin:/usr/bin:/bin",
     "LC_ALL": "C.UTF-8",
     "TZ": "UTC",
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONUNBUFFERED": "1",
-    "OPENBLAS_NUM_THREADS": "1",
-    "OMP_NUM_THREADS": "1",
-    "MKL_NUM_THREADS": "1",
+    **_THREAD_ENV,
 }
 
 
@@ -246,8 +258,18 @@ class BwrapBackend:
 # NOT a full sandbox: it relies on file permissions, so anything root-owned must be 0600/0700 (see harden_paths).
 # --------------------------------------------------------------------------------------------------------------
 _CLONE_NEWNET = 0x40000000
-_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "PYTHONDONTWRITEBYTECODE", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
-                  "OPENBLAS_NUM_THREADS", "HOME", "TZ")
+_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "PYTHONDONTWRITEBYTECODE", "HOME", "TZ", *_THREAD_ENV)
+# RLIMIT_NPROC counts every process AND thread of the jail uid, summed over all concurrent sandboxes (64 env actors
+# per rank on the 2026-12-03 runs), so it is a node-wide fork-bomb cap, not a per-snippet one. 256 was hit by normal
+# runs; override with SENSORBENCH_JAIL_NPROC.
+DEFAULT_JAIL_NPROC = 8192
+
+
+def jail_nproc() -> int:
+    try:
+        return max(64, int(os.environ.get("SENSORBENCH_JAIL_NPROC", DEFAULT_JAIL_NPROC)))
+    except ValueError:
+        return DEFAULT_JAIL_NPROC
 _net_warned = False
 
 
@@ -255,8 +277,7 @@ def scrubbed_env(workdir: str, base: Mapping[str, str] | None = None) -> dict[st
     """Minimal child environment: fixed allowlist only; never inherits secrets (HF_TOKEN, WANDB_*, *_KEY, ...)."""
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": workdir, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-        "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
+        "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1", **_THREAD_ENV,
     }
     # allowlisted overrides from the parent are limited to non-secret locale/path style keys
     for k in ("LANG", "LC_ALL", "TZ"):
@@ -284,7 +305,7 @@ def harden_paths(*paths: str | os.PathLike) -> None:
         # every parent directory the jail uid could use to traverse stays as is; the data itself is unreadable.
 
 
-def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool):
+def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool, nproc: int = DEFAULT_JAIL_NPROC):
     def apply():
         os.umask(0o077)
         if net:
@@ -302,7 +323,7 @@ def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool)
         cpu = int(timeout) + 2
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
         resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 2**20, 64 * 2**20))
-        resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+        resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
         resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     return apply
@@ -326,7 +347,7 @@ class _UidJailSession(_DirSession):
 
     def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
         b = self.backend
-        pre = _jail_preexec(b.uid, b.gid, b.memory_mb, timeout, b.net_isolated)
+        pre = _jail_preexec(b.uid, b.gid, b.memory_mb, timeout, b.net_isolated, b.nproc)
         return _run_argv([sys.executable, "-I", "-c", code], self.workdir, scrubbed_env(self.workdir), timeout,
                          b.memory_mb, preexec=pre)
 
@@ -343,6 +364,8 @@ class UidJailBackend:
         self.memory_mb, self.uid, self.base = memory_mb, uid, base
         self.gid = uid if gid is None else gid
         self.net_isolated = False
+        self.nproc = jail_nproc()
+        log.info("uidjail: uid %d, RLIMIT_NPROC %d (shared by all sandboxes of this uid)", uid, self.nproc)
         try:  # can a child unshare a network namespace here?
             subprocess.run([sys.executable, "-c", "pass"], check=True, capture_output=True, timeout=15,
                            preexec_fn=lambda: ctypes.CDLL(None, use_errno=True).unshare(_CLONE_NEWNET) == 0

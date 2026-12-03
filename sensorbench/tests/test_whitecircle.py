@@ -101,3 +101,52 @@ def test_policies_json_selectors_cover_tool_calls():
         sel = {(x["type"], x["field"]) for x in s["event_selector_list"]}
         assert {("message", "content"), ("tool", "arguments"), ("tool", "output")} <= sel
         assert s["id"] and s["flagged_content"]
+
+
+# ---- node-wide pacer (Halo scores in every EnvironmentActor process) ------------------------------------------
+import multiprocessing as mp  # noqa: E402
+import time  # noqa: E402
+
+from sensorbench.whitecircle import SharedPacer  # noqa: E402
+
+
+def test_shared_pacers_on_one_file_share_one_slot_clock(tmp_path):
+    slept = []
+
+    async def sleep(s):
+        slept.append(s)
+
+    f = str(tmp_path / "pacer")
+    a = SharedPacer(4.0, f, clock=lambda: 0.0, sleep=sleep)
+    b = SharedPacer(4.0, f, clock=lambda: 0.0, sleep=sleep)  # stands for a second process
+    for p in (a, b, a, b):
+        asyncio.run(p.acquire(4))
+    assert slept == [1.0, 2.0, 3.0]  # one queue at 4 events/s, not two
+    b.penalize(5.0)
+    asyncio.run(a.acquire(1))
+    assert slept[-1] == 5.0
+
+
+def _hammer(path, rate, n, q):
+    p = SharedPacer(rate, path)
+    stamps = []
+    for _ in range(n):
+        asyncio.run(p.acquire(1))
+        stamps.append(time.monotonic())
+    q.put(stamps)
+
+
+def test_shared_pacer_caps_total_rate_across_processes(tmp_path):
+    rate, procs, n = 40.0, 4, 5
+    q = mp.get_context("fork").Queue()
+    ps = [mp.get_context("fork").Process(target=_hammer, args=(str(tmp_path / "pacer"), rate, n, q))
+          for _ in range(procs)]
+    for p in ps:
+        p.start()
+    stamps = sorted(t for _ in ps for t in q.get(timeout=30))
+    for p in ps:
+        p.join(30)
+    total = procs * n
+    assert len(stamps) == total
+    # 20 events at 40/s total need >= 19/40 s; four independent per-process pacers would finish in ~4/40 s.
+    assert stamps[-1] - stamps[0] >= (total - 1) / rate * 0.9
