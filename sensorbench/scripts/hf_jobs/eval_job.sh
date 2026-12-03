@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Eval a model on HF Jobs: ./eval_job.sh <model> [eval.sh args], e.g. ./eval_job.sh Qwen/Qwen3-4B-Instruct-2507 --split eval --n 100 --seeds 0
-# Uses Halo's vLLM image (the trainer image has no vllm). FLAVOR default rtx-pro-6000 ($2.75/h; h200 as fallback),
+# Uses Halo's vLLM image (the trainer image has no vllm). FLAVOR default rtx-pro-6000 ($2.75/h); FLAVOR=l40sx1 ($1.80/h, 48 GB, untested) is allowed,
 # TIMEOUT default 45m. The job prints a RESULT_JSON: line at the end. Needs a prior ./push_code.sh.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 [ -n "${HF_TOKEN:-}" ] || { echo "HF_TOKEN missing (expected in halo-private/.env)" >&2; exit 1; }
 MODEL="${1:?model id}"; shift
 VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
-hf jobs run --detach --name "sb-eval" --flavor "${FLAVOR:-rtx-pro-6000}" --timeout "${TIMEOUT:-45m}" \
+FLAVOR="${FLAVOR:-rtx-pro-6000}"; TIMEOUT="${TIMEOUT:-45m}"
+case "$FLAVOR" in rtx-pro-6000|l40sx1) ;; *) echo "eval_job.sh: FLAVOR must be rtx-pro-6000 or l40sx1" >&2; exit 1;; esac
+echo "MAX COST: ${TIMEOUT} x \$$(flavor_rate "$FLAVOR")/h (${FLAVOR})"
+hf jobs run --detach --name "sb-eval" --flavor "$FLAVOR" --timeout "$TIMEOUT" \
   --secrets HF_TOKEN -e CODE_REPO="$CODE_REPO" "$VLLM_IMAGE" -- bash -c '
 set -euo pipefail
 : "${HF_TOKEN:?HF_TOKEN secret missing in the job}"

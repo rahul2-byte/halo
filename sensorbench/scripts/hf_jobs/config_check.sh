@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # CPU job: validate a GRPO config against Halo's env-arm arg dataclasses.
+# IMAGE=<img> runs it in another image (e.g. public.ecr.aws/whitecircle/halo:blackwell-1.3.0); the parse part works on cpu-basic in any of them.
 # Usage: [NG=1] config_check.sh [config] [extra halo args...]   (extra args are parsed exactly as the trainer parses them)
 # NG=1 simulates the network-group trainer: adds --rollout_server_url=http://ng-vllm:8000, SB_NETWORK_GROUP=1, and the vLLM
 # facts (SERVED_MODEL / VLLM_MAX_MODEL_LEN, from env_grpo_ng.sh defaults) so a localhost URL or a window mismatch fails here.

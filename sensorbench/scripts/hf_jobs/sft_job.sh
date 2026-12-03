@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
-# SFT warm start on HF Jobs: 1xh200, Halo Qwen3-4B LoRA on the teacher traces, pushed to a private Hub model.
+# SFT warm start on HF Jobs: 1x rtx-pro-6000 by default, Halo Qwen3-4B LoRA on the teacher traces, pushed to a private Hub model.
 # Usage: [DRY_RUN=1] [TIMEOUT_MIN=60] [TRACES=path] sft_job.sh [config relative to repo root] [halo args...]
+# Knobs: FLAVOR (default rtx-pro-6000), RATE_USD_H (default per flavor), IMAGE (default per flavor), ATTN (default sdpa on rtx-pro-6000),
+#   MAX_STEPS (passes --max_steps, e.g. 5 for a test).
 # Uploads TRACES (default data/sensorbench/sft_traces.jsonl) to the private dataset repo under sft/, then launches.
 # Run only after the teacher run has finished (the file is still being appended to while it runs).
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 CFG="${1:-examples/sft/sensorbench/qwen3-4b-sensorbench-sft.yaml}"; shift || true
-TIMEOUT_MIN="${TIMEOUT_MIN:-60}"; RATE="${RATE_USD_H:-5}"; FLAVOR="${FLAVOR:-h200}"
+TIMEOUT_MIN="${TIMEOUT_MIN:-60}"; FLAVOR="${FLAVOR:-rtx-pro-6000}"; RATE="${RATE_USD_H:-$(flavor_rate "$FLAVOR")}"
+SFT_IMAGE="${IMAGE_OVERRIDE:-$(flavor_image "$FLAVOR")}"
+EXTRA=(); ATTN_VAL="$(flavor_attn "$FLAVOR")"
+[ -z "$ATTN_VAL" ] || EXTRA+=(--attn_implementation="$ATTN_VAL")
+[ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
 DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
 TRACES="${TRACES:-$REPO_ROOT/data/sensorbench/sft_traces.jsonl}"
 MAXCOST=$(python3 -c "print(round($TIMEOUT_MIN/60*$RATE,2))")
 
 JOB_CMD=(hf jobs run --detach --name sb-sft --flavor "$FLAVOR" --timeout "${TIMEOUT_MIN}m"
   --secrets HF_TOKEN -e CODE_REPO="$CODE_REPO" -e DATA_REPO="$DATA_REPO" -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  -v "$HERE:/jobs:ro" "$IMAGE" --
-  bash /jobs/job_bootstrap.sh bash /jobs/sft_job_inner.sh "$CFG" "$@")
+  -v "$HERE:/jobs:ro" "$SFT_IMAGE" --
+  bash /jobs/job_bootstrap.sh bash /jobs/sft_job_inner.sh "$CFG" "${EXTRA[@]}" "$@")
 
-echo "MAX COST: ${TIMEOUT_MIN} min / 60 x \$${RATE}/h = ~\$${MAXCOST} (one ${FLAVOR}; expected run ~35 min = ~\$3)"
+echo "MAX COST: ${TIMEOUT_MIN} min / 60 x \$${RATE}/h = ~\$${MAXCOST} (one ${FLAVOR}, image ${SFT_IMAGE##*:}, attn ${ATTN_VAL:-yaml/auto}, max_steps ${MAX_STEPS:-yaml})"
 echo "traces: $TRACES ($(wc -l < "$TRACES") rows) -> $DATA_REPO:sft/sft_traces.jsonl (private)"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY RUN, nothing uploaded or launched. Command (token passed by name only, never printed):"

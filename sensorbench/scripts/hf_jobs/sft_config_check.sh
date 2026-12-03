@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # CPU job (~$0.01): parse the SFT yaml through Halo's parser and template/tokenize the teacher traces.
+# IMAGE=<img> runs it in another image (e.g. the blackwell one).
 # Usage: [DRY_RUN=1] [TRACES_LOCAL=path] sft_config_check.sh [config] [extra halo args...]
 # Uploads the traces to the private dataset repo (sft/) first so the job reads exactly what sft_job.sh will train on.
 set -euo pipefail

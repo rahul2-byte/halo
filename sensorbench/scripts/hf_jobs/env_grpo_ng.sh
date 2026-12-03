@@ -1,35 +1,45 @@
 #!/usr/bin/env bash
-# Env GRPO as an HF Jobs network group: 1 vLLM server job (alias "vllm") + 1 trainer job (alias "trainer"), both h200.
+# Env GRPO as an HF Jobs network group: 1 vLLM server job (alias "vllm") + 1 trainer job (alias "trainer"), default rtx-pro-6000 each; flavors are separate knobs.
 # Trainer gets --rollout_server_url=http://<prefix>vllm:8000 (built inside the job) and VLLM_GROUP_HOST = its own IP for NCCL.
+# Knobs: TRAINER_FLAVOR / VLLM_FLAVOR (h200, rtx-pro-6000, l40sx1 for vLLM), TRAINER_RATE / VLLM_RATE ($/h, default per flavor),
+#   IMAGE (trainer), VLLM_IMAGE, ATTN (trainer attention; default sdpa on rtx-pro-6000), VLLM_UTIL (--gpu-memory-utilization),
+#   MAX_STEPS (passes --max_steps, e.g. 2 for a compatibility test), CONFIG (config path; the first argument wins over it).
 # Usage: [DRY_RUN=1] env_grpo_ng.sh [config relative to repo root] [halo args...]
 # Cost control: cancels the vLLM job as soon as the trainer is terminal, or on Ctrl-C/TERM, or if vLLM dies first.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
-CFG="${1:-examples/grpo/environmental/sensorbench/qwen3-4b-sensorbench-smoke.yaml}"; shift || true
+CFG="${1:-${CONFIG:-examples/grpo/environmental/sensorbench/qwen3-4b-sensorbench-smoke.yaml}}"; shift || true
 GROUP="${GROUP:-sb-grpo}"
 TRAINER_MIN="${TRAINER_MIN:-60}"; VLLM_MIN="${VLLM_MIN:-65}"
-FLAVOR="${FLAVOR:-h200}"; RATE="${RATE_USD_H:-5}"
+TRAINER_FLAVOR="${TRAINER_FLAVOR:-rtx-pro-6000}"; VLLM_FLAVOR="${VLLM_FLAVOR:-rtx-pro-6000}"
+TRAINER_RATE="${TRAINER_RATE:-$(flavor_rate "$TRAINER_FLAVOR")}"; VLLM_RATE="${VLLM_RATE:-$(flavor_rate "$VLLM_FLAVOR")}"
+TRAINER_IMAGE="${IMAGE_OVERRIDE:-$(flavor_image "$TRAINER_FLAVOR")}"
+case "$VLLM_FLAVOR" in l40sx1|a10g-large) _U=0.80;; *) _U=0.85;; esac   # 48/24 GB cards: leave room for NCCL weight-sync buffers
+VLLM_UTIL="${VLLM_UTIL:-$_U}"
+EXTRA=(); ATTN_VAL="$(flavor_attn "$TRAINER_FLAVOR")"
+[ -z "$ATTN_VAL" ] || EXTRA+=(--attn_implementation="$ATTN_VAL")
+[ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
 VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
 MODEL="${MODEL:-Qwen/Qwen3-4B-Instruct-2507}"
 RUNS=/home/zeek/Project/slop/white/runs
 TAG="${TAG:-g1_env_grpo_smoke}"
-MAXCOST=$(python3 -c "print(round(($TRAINER_MIN+$VLLM_MIN)/60*$RATE,1))")
+MAXCOST=$(python3 -c "print(round($TRAINER_MIN/60*$TRAINER_RATE+$VLLM_MIN/60*$VLLM_RATE,2))")
 
-VLLM_CMD=(hf jobs run --detach --name "${TAG}-vllm" --flavor "$FLAVOR" --timeout "${VLLM_MIN}m"
+VLLM_CMD=(hf jobs run --detach --name "${TAG}-vllm" --flavor "$VLLM_FLAVOR" --timeout "${VLLM_MIN}m"
   --network-group "$GROUP" --network-alias vllm -e VLLM_SERVER_DEV_MODE=1 --secrets HF_TOKEN
   "$VLLM_IMAGE" -- vllm serve "$MODEL" --port 8000 --dtype auto
   --weight-transfer-config '{"backend":"nccl"}' --moe-backend triton --return-tokens-as-token-ids
   --logprobs-mode processed_logprobs --enable-prefix-caching
   --enable-auto-tool-choice --tool-call-parser hermes
-  --max-model-len 16384 --gpu-memory-utilization 0.85)
-TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$FLAVOR" --timeout "${TRAINER_MIN}m"
+  --max-model-len 16384 --gpu-memory-utilization "$VLLM_UTIL")
+TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVOR" --timeout "${TRAINER_MIN}m"
   --network-group "$GROUP" --network-alias trainer --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  -v "$HERE:/jobs:ro" "$IMAGE" --
-  bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "$@")
+  -v "$HERE:/jobs:ro" "$TRAINER_IMAGE" --
+  bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "${EXTRA[@]}" "$@")
 
-echo "MAX COST: (${TRAINER_MIN}+${VLLM_MIN})/60 x \$${RATE}/h = ~\$${MAXCOST} (two ${FLAVOR} jobs, group ${GROUP})"
+echo "MAX COST: ${TRAINER_MIN}/60 x \$${TRAINER_RATE}/h (trainer ${TRAINER_FLAVOR}) + ${VLLM_MIN}/60 x \$${VLLM_RATE}/h (vLLM ${VLLM_FLAVOR}) = ~\$${MAXCOST} (group ${GROUP}; trainer image ${TRAINER_IMAGE##*:}, attn ${ATTN_VAL:-yaml/auto}, max_steps ${MAX_STEPS:-yaml}, vllm util ${VLLM_UTIL})"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY RUN, nothing launched. Commands (token passed by name only, never printed):"
   echo "# vLLM:";    printf '%q ' "${VLLM_CMD[@]}"; echo
@@ -55,8 +65,8 @@ cancel_all() {
 trap 'echo "interrupted"; cancel_all; exit 130' INT TERM
 
 launch() { "$@" 2>&1 | grep -Eo '[0-9a-f]{24}' | head -1; }
-register() { # id what timeout_min log
-  python3 - "$RUNS/jobs.json" "$1" "$2" "$FLAVOR" "$3" "$RATE" "$4" <<'PY'
+register() { # id what flavor rate timeout_min log
+  python3 - "$RUNS/jobs.json" "$1" "$2" "$3" "$5" "$4" "$6" <<'PY'
 import sys,json,datetime
 p,jid,what,flv,tmo,rate,log=sys.argv[1:]
 try: d=json.load(open(p))
@@ -69,11 +79,11 @@ PY
 
 VID=$(launch "${VLLM_CMD[@]}") || true
 [ -n "$VID" ] || { echo "vLLM launch failed"; exit 1; }
-register "$VID" "G1 env-GRPO smoke: vLLM rollout server (network group)" "$VLLM_MIN" "runs/${TAG}_vllm.log"
+register "$VID" "G1 env-GRPO smoke: vLLM rollout server (network group)" "$VLLM_FLAVOR" "$VLLM_RATE" "$VLLM_MIN" "runs/${TAG}_vllm.log"
 echo "vLLM job:    $VID"
 TID=$(launch "${TRAIN_CMD[@]}") || true
 [ -n "$TID" ] || { echo "trainer launch failed; cancelling vLLM"; cancel_all; exit 1; }
-register "$TID" "G1 env-GRPO smoke: trainer (network group)" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
+register "$TID" "G1 env-GRPO smoke: trainer (network group)" "$TRAINER_FLAVOR" "$TRAINER_RATE" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
 echo "trainer job: $TID"
 
 RC=0; bad=0

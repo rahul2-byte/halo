@@ -5,7 +5,7 @@
 #   PYTHONPATH=. torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py <this file>
 
 model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
-attn_implementation: flash_attention_2
+attn_implementation: flash_attention_2   # default; env_grpo_ng.sh passes --attn_implementation=sdpa on rtx-pro-6000 (CLI overrides yaml)
 
 environment_type: sensorbench
 max_turns: 8
