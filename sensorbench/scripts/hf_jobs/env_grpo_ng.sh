@@ -22,7 +22,7 @@ VLLM_CMD=(hf jobs run --detach --name "${TAG}-vllm" --flavor "$FLAVOR" --timeout
   --enable-auto-tool-choice --tool-call-parser hermes
   --max-model-len 16384 --gpu-memory-utilization 0.85)
 TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$FLAVOR" --timeout "${TRAINER_MIN}m"
-  --network-group "$GROUP" --secrets HF_TOKEN
+  --network-group "$GROUP" --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -v "$HERE:/jobs:ro" "$IMAGE" --
