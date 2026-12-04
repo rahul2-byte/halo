@@ -169,11 +169,23 @@ def main():
     print("sizes:", {k: len(v) for k, v in data.items()}, flush=True)
 
     adapters = dict(e.split("=", 1) for e in a.adapters.split(",") if e)
+    def _dl(item):
+        name, repo = item
+        return name, snapshot_download(repo, local_dir=f"/var/tmp/sb_lora/{name}", allow_patterns=["adapter_*"])
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, len(adapters))) as ex:
+        got = dict(ex.map(_dl, adapters.items()))  # parallel; /var/tmp/sb_lora is a Modal Volume, so re-runs skip the download
     lora_args = []
-    for name, repo in adapters.items():
-        path = snapshot_download(repo, local_dir=f"/var/tmp/sb_lora/{name}", allow_patterns=["adapter_*"])
-        print(f"adapter {name} ready: {path}", flush=True)
-        lora_args.append(f"{name}={path}")
+    for name in adapters:
+        print(f"adapter {name} ready: {got[name]}", flush=True)
+        lora_args.append(f"{name}={got[name]}")
+    if os.environ.get("SB_VOLUME_COMMIT"):
+        try:
+            import modal
+            modal.Volume.from_name("sb-lora-cache").commit()
+        except Exception as exc:  # noqa: BLE001
+            print(f"volume commit failed: {str(exc)[:150]}", flush=True)
     cmd = ["vllm", "serve", a.base, "--port", str(PORT), "--served-model-name", a.base, "--max-model-len", "32768",
            "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--gpu-memory-utilization", "0.85"]
     if lora_args:
@@ -199,6 +211,13 @@ def main():
                 print(f"[{name}] {task} = {score:.4f} n={len(rows)} {ex} ({time.time() - t0:.0f}s)", flush=True)
             summary[name] = res
             summary[name + "__extra"] = extra
+            (out / "summary_partial.json").write_text(json.dumps(summary, indent=1))
+            print("PARTIAL_JSON:" + json.dumps({name: res}), flush=True)
+            if a.upload_repo and not a.limit:
+                try:
+                    HfApi().upload_folder(folder_path=str(out), repo_id=a.upload_repo, repo_type="dataset", path_in_repo=a.upload_path)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"partial upload failed: {str(exc)[:150]}", flush=True)
     finally:
         proc.terminate()
     summary = {"sizes": {k: len(v) for k, v in data.items()}, "scores": {k: v for k, v in summary.items() if not k.endswith("__extra")},
