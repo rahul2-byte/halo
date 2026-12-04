@@ -18,6 +18,11 @@
 # (served name = its short name, into $OUT/<name>), sharing the one EVAL_DEADLINE_S budget. A failed run does not stop the
 # others. Writes $OUT/sweep_summary.json and prints a SWEEP_RESULT_JSON: line. Unset = the single-model behavior above.
 #
+# Prepared item set: --items_tar <path in DATA_REPO> (or env ITEMS_TAR; a local file path also works) downloads the tar
+# (made by scripts/select_items.py: train.jsonl + files/) from the private dataset repo DATA_REPO (default
+# rahulsingh22/sensorbench), untars it into the data dir instead of building a split, and evaluates those items with
+# --split train semantics (held-out templates are still refused). --n/--offset/--templates still apply.
+#
 # Variants (no-training settings): EVAL_VARIANTS="t8=;t16=--max_turns 16;t16e=--max_turns 16 --prompt_variant efficient --turn_reminder"
 # (name=extra run_eval flags, ';'-separated) runs every selected model x every variant on the same server and items, into
 # $OUT/<model>__<variant>, summarized under the same key (plus mean n_tool_calls / completion_tokens). Models = base (unless
@@ -106,19 +111,31 @@ print("SWEEP_RESULT_JSON: " + json.dumps(rows, separators=(",", ":")), flush=Tru
 PYSUM
 }
 
+# fetch_items_tar <tar path in DATA_REPO | local file> <dest dir>: untars a prepared item set into dest (train.jsonl + files/)
+fetch_items_tar() {
+  local src="$1" dest="$2" local_tar="$1"
+  if [ ! -f "$src" ]; then
+    local_tar="$("${PY:-python}" -c "import os, sys; from huggingface_hub import hf_hub_download as d; print(d(repo_id=os.environ.get('DATA_REPO') or 'rahulsingh22/sensorbench', repo_type='dataset', filename=sys.argv[1]))" "$src")" || return 1
+  fi
+  tar -xf "$local_tar" -C "$dest" || return 1
+  [ -f "$dest/train.jsonl" ] || { echo "items tar has no train.jsonl" >&2; return 1; }
+}
+
 # sourced (tests): only define the helpers above
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 MODEL="${1:?usage: eval.sh <hf_model_id> [--split eval|fresh|unseen] [--n N] [--seeds 0,1,2] [--out DIR]}"; shift
-SPLIT=eval; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=(); OFFSET=0; TEMPLATES=""
+SPLIT=eval; ITEMS_TAR_ARG="${ITEMS_TAR:-}"; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=(); OFFSET=0; TEMPLATES=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --split) SPLIT="$2"; shift 2;; --n) N="$2"; shift 2;; --seeds) SEEDS="$2"; shift 2;;
     --out) OUT="$2"; shift 2;; --fresh-seed) FRESH_SEED="$2"; shift 2;;
     --offset) OFFSET="$2"; EXTRA+=(--offset "$2"); shift 2;; --templates) TEMPLATES="$2"; EXTRA+=(--templates "$2"); shift 2;;
+    --items_tar) ITEMS_TAR_ARG="$2"; shift 2;;
     --sandbox) EXTRA+=(--sandbox "$2"); shift 2;; --concurrency) EXTRA+=(--concurrency "$2"); shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
+[ -z "$ITEMS_TAR_ARG" ] || SPLIT=train   # a prepared set is always evaluated as train items
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; cd "$ROOT"
 export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
 PY="${PYTHON:-python}"
@@ -148,7 +165,10 @@ if v != '2.3.3':
     print('WARNING: pandas', v, '!= 2.3.3: item answers were validated under 2.3.3 and some (timezone ties) differ', file=sys.stderr)
 "
 BUILD_N=(); [ -n "$N" ] && BUILD_N=(--n "$N")
-if [ "$SPLIT" = train ] && [ -n "$N" ]; then
+if [ -n "$ITEMS_TAR_ARG" ]; then
+  echo "[eval.sh] items from tar $ITEMS_TAR_ARG (no split build)"
+  fetch_items_tar "$ITEMS_TAR_ARG" "$DATA"
+elif [ "$SPLIT" = train ] && [ -n "$N" ]; then
   # --offset K / --templates: the train items are built as a prefix of the split, so build enough of them (K + N * ratio)
   BUILD_N=(--n "$("$PY" -c "
 import sys
@@ -157,7 +177,7 @@ off, n, sel = int(sys.argv[1]), int(sys.argv[2]), [t for t in sys.argv[3].split(
 T = len(TRAIN_TEMPLATES)
 print(off + n * (-(-T // len(sel)) if sel else 1) + (T if sel else 0))" "$OFFSET" "$N" "$TEMPLATES")")
 fi
-"$PY" -m sensorbench.generator.build --split "$SPLIT" --seed "$SEED" ${BUILD_N[@]+"${BUILD_N[@]}"} --out "$DATA"
+[ -n "$ITEMS_TAR_ARG" ] || "$PY" -m sensorbench.generator.build --split "$SPLIT" --seed "$SEED" ${BUILD_N[@]+"${BUILD_N[@]}"} --out "$DATA"
 
 LORA_NAMES=(); LORA_ARGS=()
 if [ -n "${LORA_ADAPTERS:-}" ]; then

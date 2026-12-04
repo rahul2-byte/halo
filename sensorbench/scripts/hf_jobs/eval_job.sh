@@ -5,6 +5,7 @@
 # LoRA sweep (one vLLM server, base + adapters on the same items): LORA_ADAPTERS="nameA=org/repoA,nameB=org/repoB" TIMEOUT=90m
 #   ./eval_job.sh Qwen/Qwen3-4B-Instruct-2507 --n 100 --seeds 0   -> prints SWEEP_RESULT_JSON: (see eval.sh). Set EVAL_DEADLINE_S
 #   a few minutes under TIMEOUT so results are written before the job is killed.
+# Prepared items: ITEMS_TAR=sets/selfdistill_set.tar [DATA_REPO=rahulsingh22/sensorbench] -> eval.sh untars that set (train items) instead of building a split.
 # Variants: EVAL_VARIANTS="t8=;t16=--max_turns 16" (models x settings, see eval.sh), plus optional SKIP_BASE=1, RUN_MODELS="base,A".
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
@@ -16,7 +17,8 @@ case "$FLAVOR" in rtx-pro-6000|l40sx1) ;; *) echo "eval_job.sh: FLAVOR must be r
 echo "MAX COST: ${TIMEOUT} x \$$(flavor_rate "$FLAVOR")/h (${FLAVOR})"
 JOB_ENV=(-e CODE_REPO="$CODE_REPO"); NAME=sb-eval
 [ -n "${LORA_ADAPTERS:-}" ] && { JOB_ENV+=(-e LORA_ADAPTERS="$LORA_ADAPTERS"); NAME=sb-eval-sweep; echo "LoRA sweep: $LORA_ADAPTERS"; }
-for v in EVAL_VARIANTS SKIP_BASE RUN_MODELS; do if [ -n "${!v:-}" ]; then JOB_ENV+=(-e "$v=${!v}"); fi; done
+for v in EVAL_VARIANTS SKIP_BASE RUN_MODELS ITEMS_TAR; do if [ -n "${!v:-}" ]; then JOB_ENV+=(-e "$v=${!v}"); fi; done
+[ -n "${ITEMS_TAR:-}" ] && JOB_ENV+=(-e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}")
 [ -n "${EVAL_DEADLINE_S:-}" ] && JOB_ENV+=(-e EVAL_DEADLINE_S="$EVAL_DEADLINE_S")
 hf jobs run --detach --name "$NAME" --flavor "$FLAVOR" --timeout "$TIMEOUT" \
   --secrets HF_TOKEN "${JOB_ENV[@]}" "$VLLM_IMAGE" -- bash -c '
