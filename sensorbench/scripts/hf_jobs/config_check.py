@@ -34,6 +34,29 @@ for k in ("seed", "push_to_hub", "hub_model_id", "hub_private_repo", "save_strat
     print(f"  {k} = {getattr(grpo, k, getattr(args, k, '<n/a>'))!r}")
 print("  environment_type =", env.environment_type, "| environment_kwargs =", env.environment_kwargs)
 
+# t12all-style options (sensorbench/env.py): fail on a bad value at config time, print the resolved episode shape.
+T12_KEYS = ("stateful_sandbox", "prompt_variant", "turn_reminder", "final_answer_on_limit")
+if env.environment_type == "sensorbench":
+    from sensorbench import prompts as _sbp
+
+    _kw = dict(env.environment_kwargs)
+    _bad = []
+    if _kw.get("prompt_variant", "default") not in _sbp.PROMPT_VARIANTS:
+        _bad.append(f"prompt_variant {_kw.get('prompt_variant')!r} not in {sorted(_sbp.PROMPT_VARIANTS)}")
+    for _k in ("stateful_sandbox", "turn_reminder", "final_answer_on_limit"):
+        if _k in _kw and not isinstance(_kw[_k], bool):
+            _bad.append(f"{_k} must be a YAML boolean, got {_kw[_k]!r}")
+    if "max_turns" in _kw:
+        _bad.append("max_turns belongs at the top level of the yaml, not in environment_kwargs")
+    if _kw.get("turn_reminder") and not _kw.get("final_answer_on_limit") and (env.max_turns or 8) < 2:
+        _bad.append("turn_reminder without final_answer_on_limit needs max_turns >= 2")
+    if _bad:
+        raise SystemExit("CONFIG INVALID (sensorbench options): " + "; ".join(_bad))
+    _tool_turns = env.max_turns or 8
+    _forced = bool(_kw.get("final_answer_on_limit", False))
+    print("  sensorbench episode shape:", {k: _kw.get(k, False if k != "prompt_variant" else "default") for k in T12_KEYS},
+          f"| tool turns {_tool_turns} + forced final {int(_forced)} = {_tool_turns + int(_forced)} replies max")
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # G1 precheck beyond config parsing
@@ -265,6 +288,19 @@ def _():
             return
         raise
     try:
+        if env.environment_type == "sensorbench":  # the built env must reflect the yaml options
+            _kw = dict(env.environment_kwargs)
+            _want = _sbp.PROMPT_VARIANTS[_kw.get("prompt_variant", "default")]
+            assert e.system_prompt == _want, "env system prompt does not match prompt_variant"
+            assert e.max_turns == (env.max_turns or 8) + int(bool(_kw.get("final_answer_on_limit"))), (
+                f"env.max_turns {e.max_turns} != yaml max_turns + forced final")
+            assert e.turn_reminder == bool(_kw.get("turn_reminder", False))
+            assert e.final_answer_on_limit == bool(_kw.get("final_answer_on_limit", False))
+            assert e.stateful_sandbox == bool(_kw.get("stateful_sandbox", False))
+            _desc = e.get_tools_schema()[0]["function"]["description"]
+            assert _desc == (_sbp.TOOL_DESCRIPTION_STATEFUL if e.stateful_sandbox else _sbp.TOOL_DESCRIPTION)
+            print("  sensorbench env matches yaml options: max_turns", e.max_turns, "| reminder", e.turn_reminder,
+                  "| forced final", e.final_answer_on_limit, "| stateful", e.stateful_sandbox)
         mod.verify_rollout_template(async_cfg, e, tok, ())  # thinking-off template, effort levels, carried reasoning
         print("  verify_rollout_template: ok (rollout_thinking =", async_cfg.rollout_thinking, ")")
         kwargs = mod.probe_template_kwargs(async_cfg, e)

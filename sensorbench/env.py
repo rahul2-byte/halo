@@ -31,6 +31,27 @@ from sensorbench.sandbox import (
 MAX_TOOL_CALLS_PER_TURN = 5
 
 
+# Turn-reminder helpers. Text and arithmetic are kept identical to eval/run_eval.py (reminder_line / tool_calls_left);
+# tests/test_env_t12.py asserts the equality. They are duplicated, not imported, because run_eval imports this module.
+def reminder_line(n: int) -> str:
+    if n <= 0:
+        return "[tool calls left: 0] No tool calls left, answer now."
+    if n == 1:
+        return "[tool calls left: 1] This is the last tool call. Answer after it."
+    return f"[tool calls left: {n}]"
+
+
+def calls_left(replies_so_far: int, max_turns: int, forced_final: bool) -> int:
+    """Tool calls still allowed after the tool turn that was assistant reply number ``replies_so_far``.
+    ``max_turns`` is the number of tool-capable replies (run_eval's ``--max_turns``); without a forced final the last
+    of them must be the answer."""
+    return max(0, max_turns - replies_so_far - (0 if forced_final else 1))
+
+
+def with_reminder(content: str, n: int) -> str:
+    return content + "\n" + reminder_line(n)
+
+
 def tool_schema(stateful: bool = False) -> list[dict]:
     return [{
         "type": "function",
@@ -133,6 +154,8 @@ def run_episode(
     max_turns: int = 8,
     timeout: float = DEFAULT_TIMEOUT,
     stateful: bool = False,
+    turn_reminder: bool = False,
+    final_answer_on_limit: bool = False,
 ) -> EpisodeResult:
     messages: list[dict] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": item["prompt"]}]
     tools = tool_schema(stateful)
@@ -152,7 +175,18 @@ def run_episode(
             if session is None:
                 files = load_task_files(item.get("files"), data_root)
                 session = sandbox.open_session(files, stateful=True) if stateful else sandbox.open_session(files)
-            messages.extend(execute_tool_calls(calls, session, timeout))
+            results = execute_tool_calls(calls, session, timeout)
+            if turn_reminder:  # same line the Halo env appends; stored inline in the transcript
+                left = calls_left(sum(m["role"] == "assistant" for m in messages), max_turns, final_answer_on_limit)
+                for r in results:
+                    r["content"] = with_reminder(r["content"], left)
+            messages.extend(results)
+        if not completed and final_answer_on_limit:
+            # forced final: one extra user message, tools disabled, graded like any final reply
+            messages.append({"role": "user", "content": prompts.FORCE_FINAL_MESSAGE})
+            reply = dict(policy([dict(m) for m in messages], None))
+            messages.append({"role": "assistant", "content": reply.get("content") or ""})
+            completed = True
     finally:
         if session is not None:
             session.close()
@@ -172,6 +206,7 @@ try:
 
     from halo.environments.episodes.episode_keys import COMPLETED_KEY, CONTEXT_KEY
     from halo.environments.episodes.episode_scoring import EpisodeGrade
+    from halo.environments.episodes.messages import Message
     from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
     from halo.environments.registry import register_environment
     from halo.environments.sandbox.results import SandboxInfraError as HaloInfraError
@@ -194,6 +229,8 @@ if HALO_AVAILABLE:
 
     class SensorBenchEnv(NativeToolUseEnvironment):
         DEFAULT_MAX_TURNS = 8
+        # yaml ``max_turns`` = tool-capable replies (as run_eval --max_turns). With final_answer_on_limit the base class
+        # gets one more turn for the forced final reply.
         DEFAULT_TOOL_SUCCESS_REWARD = 0.0
         DEFAULT_TOOL_ERROR_PENALTY = 0.0
         requires_answer = True
@@ -209,6 +246,10 @@ if HALO_AVAILABLE:
             system_prompt: str | None = None,
             sandbox: Any = None,
             stateful_sandbox: bool = False,
+            prompt_variant: str = "default",
+            turn_reminder: bool = False,
+            final_answer_on_limit: bool = False,
+            max_turns: int | None = None,
             protect_paths: list | None = None,
             tamper_penalty: float | None = None,
             tamper_zero_objective: bool = False,
@@ -222,6 +263,13 @@ if HALO_AVAILABLE:
             self.tamper_scan_final = bool(tamper_scan_final)
             self.code_timeout = code_timeout
             self.stateful_sandbox = bool(stateful_sandbox)  # persistent notebook-style session per episode; default off
+            self.turn_reminder = bool(turn_reminder)
+            self.final_answer_on_limit = bool(final_answer_on_limit)
+            if prompt_variant not in prompts.PROMPT_VARIANTS:
+                raise ValueError(f"prompt_variant {prompt_variant!r} not in {sorted(prompts.PROMPT_VARIANTS)}")
+            self.tool_turns = int(self.DEFAULT_MAX_TURNS if max_turns is None else max_turns)
+            if self.tool_turns < 1:
+                raise ValueError(f"max_turns must be >= 1, got {max_turns}")
             self._sessions: dict[int, Any] = {}
             self.sandbox = sandbox or make_sandbox(sandbox_backend, memory_mb=memory_limit_mb, **(sandbox_options or {}))
             if getattr(self.sandbox, "name", "") == "uidjail" and os.geteuid() == 0:
@@ -233,7 +281,43 @@ if HALO_AVAILABLE:
                 parameters=[ToolParameter("code", "string", prompts.CODE_PARAM_DESCRIPTION)],
                 handler=self._run_python,
             ))
-            super().__init__(tool_registry=registry, system_prompt=system_prompt or prompts.SYSTEM_PROMPT, **kwargs)
+            super().__init__(
+                tool_registry=registry,
+                system_prompt=system_prompt or prompts.PROMPT_VARIANTS[prompt_variant],
+                max_turns=self.tool_turns + (1 if self.final_answer_on_limit else 0),
+                **kwargs,
+            )
+
+        # -- turn reminder + forced final answer -----------------------------------------------------------
+        def _is_forced_turn(self, trajectory) -> bool:
+            """True when the next assistant reply is the forced final one (all tool turns are spent)."""
+            return self.final_answer_on_limit and trajectory.num_turns >= self.tool_turns
+
+        def _add_action_message(self, trajectory, action, context):
+            if self._is_forced_turn(trajectory) and context and context.get("tool_calls"):
+                # Halo always advertises the tool schema, so a tool call on the forced turn is possible; it is dropped.
+                context = {k: v for k, v in context.items() if k != "tool_calls"}
+            super()._add_action_message(trajectory, action, context)
+
+        def _step_single(self, trajectory, action, context=None):
+            ctx = context or {}
+            if self.final_answer_on_limit and trajectory.num_turns > self.tool_turns:
+                ctx = {k: v for k, v in ctx.items() if k != "tool_calls"}  # forced turn: never execute calls
+            out = super()._step_single(trajectory, action, ctx)
+            if (self.final_answer_on_limit and not out.done and trajectory.num_turns == self.tool_turns):
+                last = trajectory.messages[-1]
+                if last.role == "user":  # an unproductive-turn nudge asked for a tool call: replace it
+                    last.content = prompts.FORCE_FINAL_MESSAGE
+                else:
+                    trajectory.add_message(Message.user(prompts.FORCE_FINAL_MESSAGE))
+            return out
+
+        def _record_tool_interaction(self, results, trajectory):
+            if self.turn_reminder:
+                left = calls_left(trajectory.num_turns, self.tool_turns, self.final_answer_on_limit)
+                for r in results:
+                    r.content = with_reminder(r.content, left)
+            return super()._record_tool_interaction(results, trajectory)
 
         # -- tool -------------------------------------------------------------------------------------------
         def _run_python(self, code: str) -> str:
