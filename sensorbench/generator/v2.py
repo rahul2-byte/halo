@@ -22,14 +22,17 @@ from .templates import ALL_TEMPLATES, HELDOUT_TEMPLATES, TRAIN_TEMPLATES
 from .templates.llm import NEW_ALT, NEW_META, NEW_ORACLE, NEW_TEMPLATES
 
 # eval-only templates / schemas among the NEW ones (chosen after acceptance; see runs/template_expansion.md)
-NEW_HELDOUT_TEMPLATES: tuple = ("missing.interpolation_completeness_gain_asset", "quality.longest_sentinel_aware_gap")
+NEW_HELDOUT_TEMPLATES: tuple = ("missing.interpolation_completeness_gain_asset", "quality.longest_sentinel_aware_gap",
+                                "bins.dominant_decile_label", "ratio.time_weighted_mean_ratio")
 
 N_LEGACY = 2000          # first v1 train items kept byte-identical (teacher traces were made on them)
 NEW_SEED_BASE = 10_000   # v1 train seeds used so far are < 6000; v2-only train seeds start here
 MAX_ATTEMPTS = 60
 
 ABBR = {**_ABBR_V1, "quality": "dq", "missing": "ms", "events": "ev", "peaks": "pk", "fleet": "fl",
-        "units": "un", "profiles": "pr", "correlation": "co"}
+        "units": "un", "profiles": "pr", "correlation": "co",
+        "autocorr": "ac", "bins": "bn", "coverage": "cv", "crossings": "cx", "period_compare": "pc", "ratio": "rt",
+        "records": "rc", "spread": "sp", "streaks": "sk", "trend": "td"}
 
 if set(NEW_TEMPLATES) & set(ALL_TEMPLATES) or set(NEW_SCHEMAS) & set(SCHEMAS):
     raise ValueError(f"v2 ids collide with v1: {sorted((set(NEW_TEMPLATES) & set(ALL_TEMPLATES)) | (set(NEW_SCHEMAS) & set(SCHEMAS)))}")
