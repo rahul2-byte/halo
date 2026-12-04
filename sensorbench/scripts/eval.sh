@@ -11,7 +11,60 @@
 # Model and seed go in as arguments: first arg = model, --seeds 0,1,2 (sampling seeds), --fresh-seed S (data seed for
 # --split fresh). Wall clock is capped at EVAL_DEADLINE_S (default 6600 s, under the 2 h limit); partial results are
 # written if it is hit. Exit status is non-zero if the server is dead or >20% of calls fail at the API.
+#
+# LoRA sweep: LORA_ADAPTERS="nameA=org/repoA,nameB=org/repoB" downloads each adapter repo, serves vLLM ONCE on the base
+# <hf_model_id> with --enable-lora --lora-modules, then runs run_eval for the base (into $OUT/base) and for each adapter
+# (served name = its short name, into $OUT/<name>), sharing the one EVAL_DEADLINE_S budget. A failed run does not stop the
+# others. Writes $OUT/sweep_summary.json and prints a SWEEP_RESULT_JSON: line. Unset = the single-model behavior above.
 set -euo pipefail
+
+# parse_lora_adapters "a=org/x,b=org/y" -> prints "a org/x" lines; returns non-zero on a malformed or duplicate entry
+# (callers use it inside $(...) under set -e, so any error aborts eval.sh before vLLM starts)
+parse_lora_adapters() {
+  local spec="$1" entry name repo seen=" "
+  IFS=',' read -r -a _entries <<<"$spec"
+  for entry in "${_entries[@]}"; do
+    entry="${entry#"${entry%%[![:space:]]*}"}"; entry="${entry%"${entry##*[![:space:]]}"}"; [ -z "$entry" ] && continue
+    name="${entry%%=*}"; repo="${entry#*=}"
+    if [ "$name" = "$entry" ] || [ -z "$name" ] || [ -z "$repo" ] || [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$repo" =~ [[:space:]] ]] || [ "$name" = base ]; then
+      echo "bad LORA_ADAPTERS entry '$entry' (want name=org/repo, name not 'base')" >&2; return 2
+    fi
+    case "$seen" in *" $name "*) echo "duplicate LORA_ADAPTERS name '$name'" >&2; return 2;; esac
+    seen="$seen$name "
+    echo "$name $repo"
+  done
+}
+
+# write_sweep_summary OUT "name:rc" ... -> writes OUT/sweep_summary.json and prints SWEEP_RESULT_JSON: (rc "skip" = not run)
+write_sweep_summary() {
+  local out="$1"; shift
+  "${PY:-python}" - "$out" "$@" <<'PYSUM'
+import json, sys
+from pathlib import Path
+out, rows = Path(sys.argv[1]), {}
+for arg in sys.argv[2:]:
+    name, rc = arg.rsplit(":", 1)
+    row = {"rc": None if rc == "skip" else int(rc), "status": "skipped" if rc == "skip" else "failed", "accuracy": None}
+    res = out / name / "result.json"
+    if res.exists():
+        try:
+            r = json.loads(res.read_text())
+            s = r.get("summary", {})
+            row.update(accuracy=s.get("accuracy_mean"), accuracy_std=s.get("accuracy_std"),
+                       accuracy_excl_failures=s.get("accuracy_excl_failures"), n_episodes=s.get("n_episodes"),
+                       partial=r.get("status", {}).get("partial"))
+            if row["rc"] == 0 and r.get("status", {}).get("ok"):
+                row["status"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            row["error"] = f"unreadable result.json: {exc}"
+    rows[name] = row
+(out / "sweep_summary.json").write_text(json.dumps(rows, indent=2))
+print("SWEEP_RESULT_JSON: " + json.dumps(rows, separators=(",", ":")), flush=True)
+PYSUM
+}
+
+# sourced (tests): only define the helpers above
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 MODEL="${1:?usage: eval.sh <hf_model_id> [--split eval|fresh] [--n N] [--seeds 0,1,2] [--out DIR]}"; shift
 SPLIT=eval; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=()
 while [ $# -gt 0 ]; do
@@ -46,16 +99,34 @@ if v != '2.3.3':
 BUILD_N=(); [ -n "$N" ] && BUILD_N=(--n "$N")
 "$PY" -m sensorbench.generator.build --split "$SPLIT" --seed "$SEED" ${BUILD_N[@]+"${BUILD_N[@]}"} --out "$DATA"
 
+LORA_NAMES=(); LORA_ARGS=()
+if [ -n "${LORA_ADAPTERS:-}" ]; then
+  LORA_PAIRS="$(parse_lora_adapters "$LORA_ADAPTERS")"
+  [ -n "$LORA_PAIRS" ] || { echo "[eval.sh] LORA_ADAPTERS set but empty" >&2; exit 2; }
+  LORA_DIR="${LORA_DIR:-/var/tmp/sb_lora}"
+  while read -r name repo; do
+    LORA_NAMES+=("$name")
+    if [ -z "${VLLM_SERVER_URL:-}" ]; then
+      echo "[eval.sh] downloading adapter $name <- $repo"
+      "$PY" -c "import sys; from huggingface_hub import snapshot_download as d; d(repo_id=sys.argv[1], local_dir=sys.argv[2])" \
+        "$repo" "$LORA_DIR/$name" >/dev/null
+      LORA_ARGS+=("$name=$LORA_DIR/$name")
+    fi
+  done <<<"$LORA_PAIRS"
+fi
+VLLM_LORA_FLAGS=()
+[ ${#LORA_ARGS[@]} -gt 0 ] && VLLM_LORA_FLAGS=(--enable-lora --max-lora-rank "${MAX_LORA_RANK:-64}" --max-loras "${#LORA_ARGS[@]}" --lora-modules "${LORA_ARGS[@]}")
+
 if [ -n "${VLLM_SERVER_URL:-}" ]; then
   BASE="${VLLM_SERVER_URL%/}"; BASE="${BASE%/v1}"; BASE_URL="$BASE/v1"
   echo "[eval.sh] using existing endpoint $BASE_URL (no server started)"
 else
   VLLM_LOG="$OUT/vllm.log"
   BASE_URL="http://localhost:$PORT/v1"
-  echo "[eval.sh] serving $MODEL (log: $VLLM_LOG)"
+  echo "[eval.sh] serving $MODEL${LORA_ARGS[0]:+ with LoRA ${LORA_ARGS[*]}} (log: $VLLM_LOG)"
   setsid vllm serve "$MODEL" --port "$PORT" --served-model-name "$MODEL" --max-model-len 16384 \
     --enable-auto-tool-choice --tool-call-parser hermes --gpu-memory-utilization "${GPU_UTIL:-0.85}" \
-    >"$VLLM_LOG" 2>&1 &
+    ${VLLM_LORA_FLAGS[@]+"${VLLM_LORA_FLAGS[@]}"} >"$VLLM_LOG" 2>&1 &
   VPID=$!
   for i in $(seq 1 240); do   # up to 20 min
     curl -sf "http://localhost:$PORT/health" >/dev/null 2>&1 && break
@@ -64,6 +135,28 @@ else
   done
   curl -sf "http://localhost:$PORT/health" >/dev/null || { echo "[eval.sh] vLLM never became healthy"; tail -40 "$VLLM_LOG"; exit 1; }
   echo "[eval.sh] vLLM healthy"
+fi
+
+if [ ${#LORA_NAMES[@]} -gt 0 ]; then
+  # sweep: base first, then each adapter; the remaining budget is split evenly over the runs still to go
+  RUNS=(base "${LORA_NAMES[@]}"); RCS=(); i=0
+  for name in "${RUNS[@]}"; do
+    served="$name"; [ "$name" = base ] && served="$MODEL"
+    left=$(( ${EVAL_DEADLINE_S:-6600} - SECONDS )); todo=$(( ${#RUNS[@]} - i )); i=$((i + 1))
+    if [ "$left" -lt 120 ]; then echo "[eval.sh] skip $name: only ${left}s left"; RCS+=("$name:skip"); continue; fi
+    share=$(( left / todo ))
+    echo "[eval.sh] === run $i/${#RUNS[@]}: $name (served as $served, deadline ${share}s) ==="
+    rc=0
+    "$PY" -m sensorbench.eval.run_eval --base_url "$BASE_URL" --model "$served" --data_root "$DATA" \
+      --split "$SPLIT" ${N:+--n "$N"} --seeds "$SEEDS" --out "$OUT/$name" --deadline_s "$share" \
+      ${EXTRA[@]+"${EXTRA[@]}"} || rc=$?
+    RCS+=("$name:$rc")
+    [ "$rc" -eq 0 ] || echo "[eval.sh] run $name failed (rc=$rc); continuing" >&2
+  done
+  write_sweep_summary "$OUT" "${RCS[@]}"
+  echo "[eval.sh] sweep results in $OUT"
+  for r in "${RCS[@]}"; do [ "${r##*:}" = 0 ] || exit 2; done
+  exit 0
 fi
 
 # the budget covers data build + server startup too (SECONDS = time since this script began)

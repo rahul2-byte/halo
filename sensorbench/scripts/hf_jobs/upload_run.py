@@ -18,6 +18,8 @@ REPO = "rahulsingh22/sensorbench-runs"
 def main() -> None:
     out, model = Path(sys.argv[1]), sys.argv[2]
     traj = out / "trajectories.jsonl"
+    if not traj.exists():  # LoRA sweep: per-run subdirs (base/, <adapter>/)
+        traj = next(iter(sorted(out.glob("*/trajectories.jsonl"))), traj)
     if traj.exists():
         for i, line in enumerate(traj.read_text().splitlines()[:3]):
             try:
@@ -37,9 +39,11 @@ def main() -> None:
             print(f"[upload_run] REFUSING upload: {REPO} is public", flush=True)
             return
         stage = Path(tempfile.mkdtemp())
-        for name in ("trajectories.jsonl", "result.json"):
-            if (out / name).exists():
-                shutil.copy(out / name, stage / name)
+        for name in ("trajectories.jsonl", "result.json", "sweep_summary.json", "*/trajectories.jsonl", "*/result.json"):
+            for src in out.glob(name):  # top level, plus one subdir per run in a LoRA sweep
+                dst = stage / src.relative_to(out)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, dst)
         log = out / "vllm.log"
         if log.exists():
             (stage / "vllm.log.tail").write_text("\n".join(log.read_text(errors="replace").splitlines()[-300:]))
