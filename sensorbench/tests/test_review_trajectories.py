@@ -108,3 +108,22 @@ def test_dry_run_makes_no_call(tmp_path, capsys):
                                  request_timeout=5, price_in=None, price_out=None, compare=None, dry_run=True)
     assert rt.run(args, client=Fake([AssertionError("called")])) == []
     assert "ESTIMATE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reply", [
+    "Let me think... the loop repeats.\n" + json.dumps(GOOD),
+    "```json\n" + json.dumps(GOOD) + "\n```\nHope that helps",
+    '{"example": 1} then ' + json.dumps(GOOD),
+    "<think>{\"primary\": \"P1\"}</think>" + json.dumps(GOOD),
+    json.dumps({**GOOD, "primary": "P3 error-loop", "best_fix": "Prompt", "wasted_turns": "4", "secondary": "P7"}),
+])
+def test_robust_parse(reply):
+    lab = rt.validate_label(rt.parse_json(reply))
+    assert (lab["primary"], lab["best_fix"], lab["wasted_turns"], lab["secondary"]) == ("P3", "prompt", 4, ["P7"])
+
+
+def test_fix_aliases_and_failure_has_raw():
+    assert rt.norm_fix("forced final answer") == "forced_final_answer"
+    assert rt.norm_fix("more training data for this type") == "more_training_data_for_this_type"
+    lab = rt.label_episode(Fake(["thinking forever, no json"]), "nebius", EP, _budget(), _args())
+    assert lab["error"].startswith("bad json") and lab["raw"].startswith("thinking")

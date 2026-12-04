@@ -218,53 +218,84 @@ class Budget:
             self.usd += (tin * self.price[0] + tout * self.price[1]) / 1e6
 
 
+def norm_code(x) -> str:
+    """'P3', 'p3', 'P3 error-loop', 'P3: error-loop' -> 'P3' (anything else is returned upper-cased, to be rejected)."""
+    m = re.match(r"\s*P\s*0*(\d{1,2})\b", str(x), re.I)
+    return f"P{m.group(1)}" if m else str(x).strip().upper()
+
+
+def norm_fix(x) -> str:
+    t = re.sub(r"[\s\-/]+", "_", str(x).strip().lower())
+    if t in FIXES:
+        return t
+    hits = [f for f in FIXES if t.startswith(f) or f.startswith(t) and len(t) >= 4]
+    return hits[0] if len(hits) == 1 else t
+
+
 def validate_label(obj) -> dict:
     """Return a normalised label dict or raise ValueError."""
     if not isinstance(obj, dict):
         raise ValueError("not an object")
-    primary = str(obj.get("primary", "")).strip().upper()
+    primary = norm_code(obj.get("primary", ""))
     if primary not in CAUSES:
         raise ValueError(f"bad primary {obj.get('primary')!r}")
     sec = obj.get("secondary") or []
+    if isinstance(sec, str):
+        sec = re.findall(r"P\s*\d{1,2}", sec, re.I)
     if not isinstance(sec, list):
         raise ValueError("secondary must be a list")
-    sec = [str(s).strip().upper() for s in sec]
+    sec = [norm_code(s) for s in sec]
     if any(s not in CAUSES for s in sec):
         raise ValueError("bad secondary code")
     try:
-        wasted = int(obj.get("wasted_turns"))
+        wasted = int(float(obj.get("wasted_turns")))
     except (TypeError, ValueError):
         raise ValueError("wasted_turns must be int") from None
     if wasted < 0:
         raise ValueError("wasted_turns negative")
-    fix = str(obj.get("best_fix", "")).strip()
+    fix = norm_fix(obj.get("best_fix", ""))
     if fix not in FIXES:
-        raise ValueError(f"bad best_fix {fix!r}")
+        raise ValueError(f"bad best_fix {obj.get('best_fix')!r}")
     ev = str(obj.get("evidence", "")).strip()
     if not ev:
         raise ValueError("empty evidence")
-    return dict(primary=primary, secondary=[s for s in sec if s != primary], wasted_turns=wasted, best_fix=fix, evidence=ev)
+    return dict(primary=primary, secondary=[s for s in dict.fromkeys(sec) if s != primary], wasted_turns=wasted, best_fix=fix,
+                evidence=ev)
 
 
 def parse_json(txt: str):
-    txt = re.sub(r"<think>.*?</think>", "", txt or "", flags=re.S).strip()
-    m = re.search(r"\{.*\}", txt, flags=re.S)
-    return json.loads(m.group(0) if m else txt)
+    """Last JSON object in the reply that looks like a label (reasoning text and code fences around it are ignored)."""
+    txt = re.sub(r"<think>.*?</think>", "", txt or "", flags=re.S)
+    txt = re.sub(r"```(?:json)?", "", txt)
+    dec, found, i = json.JSONDecoder(), [], 0
+    while (i := txt.find("{", i)) != -1:
+        try:
+            obj, end = dec.raw_decode(txt, i)
+        except json.JSONDecodeError:
+            i += 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        i = end
+    labels = [o for o in found if "primary" in o]
+    if not (labels or found):
+        raise json.JSONDecodeError("no JSON object in reply", txt, 0)
+    return (labels or found)[-1]
 
 
 def label_episode(client, provider, ep, budget, args):
-    """One labelled episode; at most two requests (one retry on bad JSON). Raises BudgetStop at a cap."""
+    """One labelled episode; at most two requests (one retry on bad JSON). Raises BudgetStop at a cap.
+    On failure returns {"error": reason, "raw": first 300 chars of the last reply}."""
     cfg = PROVIDERS[provider]
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": ep["text"][: args.max_chars]}]
-    err = ""
+    err, raw, tokens = "", "", args.max_tokens
     for attempt in range(2):
         budget.reserve()
         if args.pace:
             time.sleep(args.pace)
-        kw = dict(model=args.model or cfg["model"], messages=msgs, temperature=0.0, max_tokens=args.max_tokens,
-                  timeout=args.request_timeout)
+        kw = dict(model=args.model or cfg["model"], messages=msgs, temperature=0.0, max_tokens=tokens,
+                  timeout=args.request_timeout, response_format={"type": "json_object"})
         if provider == "mistral":
-            kw["response_format"] = {"type": "json_object"}
             kw["extra_body"] = {"reasoning_effort": "low"}
             kw["max_tokens"] += 2000
         try:
@@ -272,20 +303,24 @@ def label_episode(client, provider, ep, budget, args):
         except Exception as exc:  # noqa: BLE001
             if getattr(exc, "status_code", None) in (401, 403):
                 raise
-            err = f"api error {exc!r}"[:150]
+            err = f"api error {exc!r}"[:200]
             continue
         u = r.usage
         budget.record(getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0)
-        txt = r.choices[0].message.content or ""
+        ch = r.choices[0]
+        txt = ch.message.content or ""
         if isinstance(txt, list):
             txt = "".join(c.get("text", "") for c in txt if isinstance(c, dict))
+        raw = txt[:300]
         try:
             return validate_label(parse_json(txt))
         except (ValueError, json.JSONDecodeError) as exc:
-            err = f"bad json: {exc}"
+            err = f"bad json: {exc} (finish_reason={getattr(ch, 'finish_reason', None)})"
+            if getattr(ch, "finish_reason", None) == "length":
+                tokens *= 2  # reasoning ate the budget: the retry gets twice as much
             msgs = msgs + [{"role": "assistant", "content": txt[:1500]},
                            {"role": "user", "content": f"Invalid ({exc}). Reply again with ONLY the strict JSON object."}]
-    return {"error": err}
+    return {"error": err, "raw": raw}
 
 
 def estimate(eps, budget_price, args):
@@ -366,6 +401,9 @@ def run(args, client=None) -> list:
         client = OpenAI(base_url=cfg["url"], api_key=key, max_retries=0)
     budget = Budget(args.max_requests, args.max_usd, price)
     rows, errors, stop = [], [], []
+    Path(args.out).mkdir(parents=True, exist_ok=True)
+    failures_path = Path(args.out) / "failures.jsonl"
+    failures_path.write_text("")
 
     def work(ep):
         if stop:
@@ -377,6 +415,8 @@ def run(args, client=None) -> list:
             return None
         if "error" in lab:
             errors.append((ep["id"], lab["error"]))
+            with open(failures_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"id": ep["id"], "reason": lab["error"], "raw": lab.get("raw", "")}) + "\n")
             return None
         return dict(model=ep["model"], id=ep["id"], template=ep["template"], tier=ep["tier"], **lab)
 
@@ -408,7 +448,7 @@ def main(argv=None):
     ap.add_argument("--max-usd", type=float, required=True)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--pace", type=float, default=0.2)
-    ap.add_argument("--max-tokens", type=int, default=600)
+    ap.add_argument("--max-tokens", type=int, default=3000)
     ap.add_argument("--max-chars", type=int, default=24000)
     ap.add_argument("--request-timeout", type=float, default=120)
     ap.add_argument("--price-in", type=float, default=None)
