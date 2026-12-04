@@ -21,7 +21,7 @@ TIMEOUT_MIN = int(os.environ.get("TIMEOUT_MIN") or 0)
 if not TIMEOUT_MIN and modal.is_local():
     raise SystemExit("TIMEOUT_MIN is required")
 IMAGE = os.environ.get("VLLM_IMAGE", "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0")
-PINS = "pandas==2.3.3 numpy==2.4.6 openai==3.63.0 huggingface_hub==2.5.0"
+PINS = "pandas==2.3.3 numpy==2.4.6 openai==3.63.0 huggingface_hub==2.5.0 scipy==1.17.0 statsmodels==0.14.6 scikit-learn==1.8.0"
 
 # Eval venv is built at image-build time (cached) on the image's own Python; the image's vLLM python is never modified.
 BUILD_SH = f"""set -e
@@ -34,6 +34,7 @@ else
   "$VLLM_PY" -m venv /work/evalenv
   /work/evalenv/bin/python -m pip install -q {PINS}
 fi
+/work/evalenv/bin/python -c "import numpy, pandas, scipy, statsmodels, sklearn"
 /work/evalenv/bin/python -m compileall -q /work/evalenv/lib >/dev/null 2>&1 || true
 """
 # run_commands is parsed as a Dockerfile line: pass the script as one base64 one-liner.

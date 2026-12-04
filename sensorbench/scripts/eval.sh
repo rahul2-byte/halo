@@ -7,7 +7,7 @@
 #
 # Endpoint mode (preferred by the competition guide): set VLLM_SERVER_URL=http://host:8000[/v1] and no server is
 # started here; the endpoint must serve <hf_model_id> under that exact name. Launch it like this:
-#   vllm serve <hf_model_id> --port 8000 --served-model-name <hf_model_id> --max-model-len 16384 \
+#   vllm serve <hf_model_id> --port 8000 --served-model-name <hf_model_id> --max-model-len 32768 \
 #     --enable-auto-tool-choice --tool-call-parser hermes --gpu-memory-utilization 0.85
 # Model and seed go in as arguments: first arg = model, --seeds 0,1,2 (sampling seeds), --fresh-seed S (data seed for
 # --split fresh). Wall clock is capped at EVAL_DEADLINE_S (default 6600 s, under the 2 h limit); partial results are
@@ -204,7 +204,7 @@ else
   VLLM_LOG="$OUT/vllm.log"
   BASE_URL="http://localhost:$PORT/v1"
   echo "[eval.sh] serving $MODEL${LORA_ARGS[0]:+ with LoRA ${LORA_ARGS[*]}} (log: $VLLM_LOG)"
-  setsid vllm serve "$MODEL" --port "$PORT" --served-model-name "$MODEL" --max-model-len 16384 \
+  setsid vllm serve "$MODEL" --port "$PORT" --served-model-name "$MODEL" --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" \
     --enable-auto-tool-choice --tool-call-parser hermes --gpu-memory-utilization "${GPU_UTIL:-0.85}" \
     ${VLLM_LORA_FLAGS[@]+"${VLLM_LORA_FLAGS[@]}"} >"$VLLM_LOG" 2>&1 &
   VPID=$!

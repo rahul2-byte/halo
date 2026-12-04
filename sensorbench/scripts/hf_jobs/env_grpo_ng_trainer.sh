@@ -40,6 +40,7 @@ until curl -sf "http://${VLLM_HOST}:8000/health" >/dev/null; do
 done
 echo "vLLM up after $((SECONDS - start))s"
 
+bash /workspace/sensorbench/scripts/hf_jobs/install_sci_libs.sh "$(command -v python3)"   # sandbox libs in the trainer env
 cd /workspace
 DIST_NCCL_TIMEOUT_MINUTES=60 \
   torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py "$CFG" \

@@ -17,6 +17,15 @@ TOOL_DESCRIPTION_STATEFUL = (
     "and there is no network access."
 )
 
+# Stateful + scientific libraries (env option sci_libs / run_eval --sci_libs); the two descriptions above stay unchanged.
+TOOL_DESCRIPTION_STATEFUL_V2 = (
+    "Run Python code (pandas, numpy, scipy, statsmodels and scikit-learn are available) in a persistent session whose "
+    "working directory holds the task's CSV files. Variables and imports persist between calls within this task, like "
+    "a notebook. Files you write there persist between calls. Use print() to see results. Output is truncated to "
+    "4000 characters, a call is killed after 10 seconds (the session then restarts and its variables are lost), "
+    "and there is no network access."
+)
+
 CODE_PARAM_DESCRIPTION = "Python source code to execute; read the CSV files by relative filename."
 
 SYSTEM_PROMPT = """You are a careful time-series data analyst. You answer questions about sensor, fleet and meter data stored in CSV files in your working directory.
@@ -47,5 +56,13 @@ EFFICIENCY_PARAGRAPH = (
 SYSTEM_PROMPT_EFFICIENT = SYSTEM_PROMPT + "\n\n" + EFFICIENCY_PARAGRAPH
 
 PROMPT_VARIANTS = {"default": SYSTEM_PROMPT, "efficient": SYSTEM_PROMPT_EFFICIENT}
+
+# `efficient` + a note on the extra libraries (run_eval --prompt_variant efficient_libs). Pair with --sci_libs.
+LIBS_PARAGRAPH = (
+    "Besides pandas and numpy you may use scipy, statsmodels and scikit-learn when they make a computation more "
+    "reliable than hand-written code (statistical tests, regression, interpolation, robust statistics)."
+)
+SYSTEM_PROMPT_EFFICIENT_LIBS = SYSTEM_PROMPT_EFFICIENT + " " + LIBS_PARAGRAPH
+PROMPT_VARIANTS["efficient_libs"] = SYSTEM_PROMPT_EFFICIENT_LIBS
 
 FORCE_FINAL_MESSAGE = "Tool budget used up. Reply now with your FINAL_ANSWER line only."

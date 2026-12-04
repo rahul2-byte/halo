@@ -52,12 +52,21 @@ def with_reminder(content: str, n: int) -> str:
     return content + "\n" + reminder_line(n)
 
 
-def tool_schema(stateful: bool = False) -> list[dict]:
+def tool_description(stateful: bool = False, sci_libs: bool = False) -> str:
+    """Tool description; ``sci_libs`` (scipy/statsmodels/scikit-learn available) needs the stateful session."""
+    if sci_libs:
+        if not stateful:
+            raise ValueError("sci_libs requires the stateful sandbox")
+        return prompts.TOOL_DESCRIPTION_STATEFUL_V2
+    return prompts.TOOL_DESCRIPTION_STATEFUL if stateful else prompts.TOOL_DESCRIPTION
+
+
+def tool_schema(stateful: bool = False, sci_libs: bool = False) -> list[dict]:
     return [{
         "type": "function",
         "function": {
             "name": prompts.TOOL_NAME,
-            "description": prompts.TOOL_DESCRIPTION_STATEFUL if stateful else prompts.TOOL_DESCRIPTION,
+            "description": tool_description(stateful, sci_libs),
             "parameters": {
                 "type": "object",
                 "properties": {"code": {"type": "string", "description": prompts.CODE_PARAM_DESCRIPTION}},
@@ -156,9 +165,10 @@ def run_episode(
     stateful: bool = False,
     turn_reminder: bool = False,
     final_answer_on_limit: bool = False,
+    sci_libs: bool = False,
 ) -> EpisodeResult:
     messages: list[dict] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": item["prompt"]}]
-    tools = tool_schema(stateful)
+    tools = tool_schema(stateful, sci_libs)
     completed = False
     session = None
     try:
@@ -246,6 +256,7 @@ if HALO_AVAILABLE:
             system_prompt: str | None = None,
             sandbox: Any = None,
             stateful_sandbox: bool = False,
+            sci_libs: bool = False,
             prompt_variant: str = "default",
             turn_reminder: bool = False,
             final_answer_on_limit: bool = False,
@@ -263,6 +274,9 @@ if HALO_AVAILABLE:
             self.tamper_scan_final = bool(tamper_scan_final)
             self.code_timeout = code_timeout
             self.stateful_sandbox = bool(stateful_sandbox)  # persistent notebook-style session per episode; default off
+            self.sci_libs = bool(sci_libs)  # tool description says scipy/statsmodels/sklearn are available (needs stateful)
+            if self.sci_libs and not self.stateful_sandbox:
+                raise ValueError("sci_libs requires stateful_sandbox")
             self.turn_reminder = bool(turn_reminder)
             self.final_answer_on_limit = bool(final_answer_on_limit)
             if prompt_variant not in prompts.PROMPT_VARIANTS:
@@ -277,7 +291,7 @@ if HALO_AVAILABLE:
                 harden_paths(self.data_root, *(protect_paths or []))
             registry = NativeToolRegistry().register(NativeTool(
                 name=prompts.TOOL_NAME,
-                description=prompts.TOOL_DESCRIPTION_STATEFUL if self.stateful_sandbox else prompts.TOOL_DESCRIPTION,
+                description=tool_description(self.stateful_sandbox, self.sci_libs),
                 parameters=[ToolParameter("code", "string", prompts.CODE_PARAM_DESCRIPTION)],
                 handler=self._run_python,
             ))

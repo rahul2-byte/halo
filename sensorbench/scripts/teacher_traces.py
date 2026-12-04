@@ -114,10 +114,10 @@ def make_policy(client, args, budget: Budget, seed: int, usage: dict):
     return policy
 
 
-def sft_row(item: dict, messages: list[dict], model: str, stateful: bool = False) -> dict:
+def sft_row(item: dict, messages: list[dict], model: str, stateful: bool = False, sci_libs: bool = False) -> dict:
     return {
         "prompt": messages,
-        "tools": tool_schema(stateful),
+        "tools": tool_schema(stateful, sci_libs),
         "id": item["id"], "template": item.get("template"), "family": item.get("family"), "tier": item.get("tier"),
         "generated_with": model,
     }
@@ -140,7 +140,7 @@ def run_item(item: dict, client, args, budget: Budget, sandbox, idx: int) -> dic
     try:
         res = run_episode(policy, item, sandbox, args.data_root,
                           system_prompt=SYSTEM_PROMPT_VARIANTS[getattr(args, "prompt_variant", "default")],
-                          max_turns=max_turns, stateful=stateful)
+                          max_turns=max_turns, stateful=stateful, sci_libs=bool(getattr(args, "sci_libs", False)))
         messages, completed, objective, stats = res.messages, res.completed, res.objective, res.stats
         rec["forced_final"] = False
         if force_final and not completed:
@@ -251,6 +251,7 @@ def main(argv=None) -> dict:
     ap.add_argument("--prompt_variant", choices=sorted(prompts.PROMPT_VARIANTS), default="default")
     ap.add_argument("--turn_reminder", action="store_true", help="append '[tool calls left: N]' to tool results")
     ap.add_argument("--final_answer_on_limit", action="store_true", help="one more tools-disabled reply when the limit is hit")
+    ap.add_argument("--sci_libs", action="store_true", help="tool description says scipy/statsmodels/scikit-learn are available (needs --stateful_sandbox)")
     ap.add_argument("--stateful_sandbox", action="store_true", help="persistent python session; records the stateful tool description")
     ap.add_argument("--seed", type=int, default=0, help="train-split build seed")
     ap.add_argument("--model", default=DEFAULT_MODEL)
@@ -328,7 +329,7 @@ def main(argv=None) -> dict:
                 f.write(json.dumps(rec, default=str) + "\n")
             if rec["accepted"]:
                 with open(traces_path, "a") as f:
-                    f.write(json.dumps(sft_row(it, rec["messages"], args.model, args.stateful_sandbox), default=str) + "\n")
+                    f.write(json.dumps(sft_row(it, rec["messages"], args.model, args.stateful_sandbox, getattr(args, "sci_libs", False)), default=str) + "\n")
             print(f"[teacher] {it['id']} {rec['status']} tool_calls={rec['n_tool_calls']} "
                   f"tok={rec['prompt_tokens']}+{rec['completion_tokens']} req={budget.requests}/{budget.max}", flush=True)
         return rec

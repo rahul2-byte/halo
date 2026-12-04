@@ -201,7 +201,7 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
     try:
         res = await loop.run_in_executor(pool, lambda: run_episode(
             policy, item, sandbox, args.data_root, system_prompt=system_prompt, max_turns=args.max_turns,
-            stateful=getattr(args, "stateful_sandbox", False)))
+            stateful=getattr(args, "stateful_sandbox", False), sci_libs=getattr(args, "sci_libs", False)))
         messages, objective, completed, stats = res.messages, res.objective, res.completed, res.stats
         if force_final and not completed:
             messages = list(messages) + [{"role": "user", "content": prompts.FORCE_FINAL_MESSAGE}]
@@ -341,6 +341,8 @@ def main(argv=None) -> dict:
     ap.add_argument("--sandbox", default="auto")
     ap.add_argument("--stateful_sandbox", action="store_true",
                     help="persistent notebook-style python session per episode (variables/imports survive between calls)")
+    ap.add_argument("--sci_libs", action="store_true",
+                    help="tool description says scipy/statsmodels/scikit-learn are available (needs --stateful_sandbox and the libs installed)")
     ap.add_argument("--temperature", type=float, default=DEFAULT_SAMPLING["temperature"])
     ap.add_argument("--top_p", type=float, default=DEFAULT_SAMPLING["top_p"])
     ap.add_argument("--max_tokens", type=int, default=DEFAULT_SAMPLING["max_tokens"])
@@ -383,7 +385,7 @@ def main(argv=None) -> dict:
     conditions = {"model": args.model, "split": args.split, "n": len(items), "offset": args.offset, "templates": sorted(sel_templates), "seeds": args.seeds_list,
                   "max_turns": args.max_turns, "temperature": args.temperature, "top_p": args.top_p,
                   "max_tokens": args.max_tokens, "prompt_variant": args.prompt_variant, "turn_reminder": args.turn_reminder,
-                  "final_answer_on_limit": args.final_answer_on_limit, "sandbox_backend": backend, "stateful_sandbox": args.stateful_sandbox, "concurrency": args.concurrency,
+                  "final_answer_on_limit": args.final_answer_on_limit, "sandbox_backend": backend, "stateful_sandbox": args.stateful_sandbox, "sci_libs": args.sci_libs, "concurrency": args.concurrency,
                   "deadline_s": args.deadline_s, "system_prompt_sha": hashlib.sha256(prompts.PROMPT_VARIANTS[args.prompt_variant].encode()).hexdigest()[:12]}
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

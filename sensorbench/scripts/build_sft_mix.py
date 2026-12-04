@@ -38,12 +38,14 @@ def n_tool_calls(row: dict) -> int:
     return sum(len(m.get("tool_calls") or []) for m in row["prompt"] if m.get("role") == "assistant")
 
 
-def convert(row: dict, max_turns: int = MAX_TURNS) -> dict | None:
-    """Old trace -> t12all row; None if it used more than max_turns tool calls (or has no system message)."""
+def convert(row: dict, max_turns: int = MAX_TURNS, variant: str = "efficient", sci_libs: bool = False) -> dict | None:
+    """Old trace -> t<max_turns>all row (system prompt = PROMPT_VARIANTS[variant], tool description stateful, or the
+    sci-libs V2 one with ``sci_libs``, reminder lines recomputed for max_turns); None if it used more than max_turns
+    tool calls (or has no system message)."""
     msgs = copy.deepcopy(row["prompt"])
     if n_tool_calls(row) > max_turns or not msgs or msgs[0].get("role") != "system":
         return None
-    msgs[0]["content"] = SYSTEM
+    msgs[0]["content"] = prompts.PROMPT_VARIANTS[variant]
     replies = 0
     for m in msgs:
         if m["role"] == "assistant":
@@ -52,26 +54,26 @@ def convert(row: dict, max_turns: int = MAX_TURNS) -> dict | None:
             m["content"] = with_reminder(m["content"], calls_left(replies, max_turns, True))
     out = dict(row)
     out["prompt"] = msgs
-    out["tools"] = tool_schema(True)
+    out["tools"] = tool_schema(True, sci_libs)
     return out
 
 
-def check_t12all(row: dict) -> list[str]:
+def check_t12all(row: dict, max_turns: int = MAX_TURNS, variant: str = "efficient", sci_libs: bool = False) -> list[str]:
     """Structural problems of a row against the t12all format (empty list = ok)."""
     bad = []
     if list(row.keys()) != ROW_KEYS:
         bad.append(f"keys {list(row.keys())}")
     p = row.get("prompt") or []
-    if not p or p[0].get("role") != "system" or p[0].get("content") != SYSTEM:
+    if not p or p[0].get("role") != "system" or p[0].get("content") != prompts.PROMPT_VARIANTS[variant]:
         bad.append("system prompt")
-    if row.get("tools") != tool_schema(True):
+    if row.get("tools") != tool_schema(True, sci_libs):
         bad.append("tool schema")
     replies = 0
     for m in p:
         if m["role"] == "assistant":
             replies += 1
         elif m["role"] == "tool":
-            if not isinstance(m["content"], str) or not m["content"].endswith("\n" + reminder_line(calls_left(replies, MAX_TURNS, True))):
+            if not isinstance(m["content"], str) or not m["content"].endswith("\n" + reminder_line(calls_left(replies, max_turns, True))):
                 bad.append("reminder text/count")
                 break
     return bad
@@ -133,14 +135,16 @@ def write(out: Path, name: str, parts: list[tuple[str, list[dict]]], notes: dict
     return man
 
 
-def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclude: list[Path] | None = None) -> dict:
+def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclude: list[Path] | None = None,
+        max_turns: int = MAX_TURNS, variant: str = "efficient", sci_libs: bool = False) -> dict:
+    fmt = dict(max_turns=max_turns, variant=variant, sci_libs=sci_libs)
     banned, excl, stats = banned_templates(), eval_ids(exclude or []), Counter()
     old_raw = read_jsonl(old)
-    conv = [c for c in (convert(r) for r in old_raw) if c is not None]
+    conv = [c for c in (convert(r, **fmt) for r in old_raw) if c is not None]
     stats["old_in"], stats["old_dropped_over_12_calls"] = len(old_raw), len(old_raw) - len(conv)
     old_rows = screen(conv, banned, excl, stats, "old")
     new_rows = screen(read_jsonl(new), banned, excl, stats, "new") if new and new.exists() else []
-    bad = [r["id"] for r in old_rows + new_rows if check_t12all(r)]
+    bad = [r["id"] for r in old_rows + new_rows if check_t12all(r, **fmt)]
     if bad:
         raise SystemExit(f"{len(bad)} rows not in t12all form, e.g. {bad[:3]}")
     out.mkdir(parents=True, exist_ok=True)
@@ -154,7 +158,7 @@ def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclud
         return manifests
     sd_stats = Counter()
     sd = dedup(screen(read_jsonl(selfdistill), banned, excl, sd_stats, "selfdistill"))
-    bad = [r["id"] for r in sd if check_t12all(r)]
+    bad = [r["id"] for r in sd if check_t12all(r, **fmt)]
     if bad:
         raise SystemExit(f"{len(bad)} self-distilled rows not in t12all form, e.g. {bad[:3]}")
     old_d = dedup(old_rows)
@@ -168,6 +172,10 @@ def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclud
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
+    ap.add_argument("--max-turns", type=int, default=MAX_TURNS, help="tool-call limit the reminder lines are computed for (12/16/20)")
+    ap.add_argument("--sci-libs", action="store_true", help="rewrite the tool description to TOOL_DESCRIPTION_STATEFUL_V2 (scipy/statsmodels/sklearn); "
+                    "the system prompt becomes efficient_libs unless --variant is given")
+    ap.add_argument("--variant", choices=sorted(prompts.PROMPT_VARIANTS), default=None, help="system prompt variant (default efficient; efficient_libs with --sci-libs)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("convert")
     c.add_argument("--old", required=True)
@@ -179,19 +187,20 @@ def main(argv=None):
     m.add_argument("--out", required=True)
     m.add_argument("--exclude-ids", nargs="*", default=[], help="jsonl files; rows with split != train (or bare id strings) are refused")
     a = ap.parse_args(argv)
+    fmt = dict(max_turns=a.max_turns, variant=a.variant or ("efficient_libs" if a.sci_libs else "efficient"), sci_libs=a.sci_libs)
     if a.cmd == "convert":
         rows = read_jsonl(Path(a.old))
-        conv = [c for c in (convert(r) for r in rows) if c is not None]
-        bad = [r["id"] for r in conv if check_t12all(r)]
+        conv = [c for c in (convert(r, **fmt) for r in rows) if c is not None]
+        bad = [r["id"] for r in conv if check_t12all(r, **fmt)]
         if bad:
             raise SystemExit(f"{len(bad)} converted rows fail validation, e.g. {bad[:3]}")
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         Path(a.out).write_text("".join(json.dumps(r) + "\n" for r in conv))
-        res = {"in": len(rows), "converted": len(conv), "dropped_over_12_calls": len(rows) - len(conv)}
+        res = {"in": len(rows), "converted": len(conv), "dropped_over_max_calls": len(rows) - len(conv), **fmt}
     else:
         res = {k: {"rows": v["rows"], "by_source": v["by_source"]} for k, v in mix(
             Path(a.old), Path(a.new) if a.new else None, Path(a.selfdistill) if a.selfdistill else None,
-            Path(a.out), [Path(p) for p in a.exclude_ids]).items()}
+            Path(a.out), [Path(p) for p in a.exclude_ids], **fmt).items()}
     print(json.dumps(res))
     return res
 

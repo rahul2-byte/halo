@@ -44,7 +44,7 @@ warmup_steps: 10
 # --- Sequence length & packing ---
 # Longest trace in the first 122 teacher traces is 10.8k tokens (mean 3.9k); 16384 leaves headroom for the full 2,000.
 # Rows longer than max_length are DROPPED, not truncated; sft_config_check.py prints the count.
-max_length: 16384
+max_length: 32768
 packing: true
 
 # --- Output / checkpoints (never "no": the job can die) ---

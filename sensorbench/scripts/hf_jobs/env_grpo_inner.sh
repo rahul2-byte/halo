@@ -13,7 +13,7 @@ chown -R root:root "$DATA"; chmod -R go-rwx "$DATA"   # the uidjail user must no
 NCCL_SO=$("$V/bin/python" -c "import nvidia.nccl,os;print(os.path.join(list(nvidia.nccl.__path__)[0],'lib/libnccl.so.2'))")
 CUDA_VISIBLE_DEVICES=1 PYTHONPATH=/workspace/vllm_patches:/workspace/nccl_compat VLLM_NCCL_SO_PATH="$NCCL_SO" \
 VLLM_SERVER_DEV_MODE=1 VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENFORCE_STRICT_TOOL_CALLING=0 \
-nohup "$V/bin/vllm" serve "${MODEL:-Qwen/Qwen3-4B-Instruct-2507}" --port 8000 --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype auto \
+nohup "$V/bin/vllm" serve "${MODEL:-Qwen/Qwen3-4B-Instruct-2507}" --port 8000 --gpu-memory-utilization 0.85 --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --dtype auto \
   --weight-transfer-config '{"backend": "nccl"}' --moe-backend triton --return-tokens-as-token-ids \
   --logprobs-mode processed_logprobs --enable-prefix-caching \
   --enable-auto-tool-choice --tool-call-parser hermes > /workspace/vllm.log 2>&1 &
@@ -27,6 +27,7 @@ done
 curl -sf localhost:8000/health >/dev/null || { echo "vLLM not healthy in 10 min"; exit 1; }
 echo "vLLM up"
 
+bash /workspace/sensorbench/scripts/hf_jobs/install_sci_libs.sh "$(command -v python3)"   # sandbox libs in the trainer env
 cd /workspace
 CUDA_VISIBLE_DEVICES=0 DIST_NCCL_TIMEOUT_MINUTES=60 \
   torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py "$CFG" "$@"

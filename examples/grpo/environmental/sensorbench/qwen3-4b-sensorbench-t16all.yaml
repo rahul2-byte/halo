@@ -1,0 +1,90 @@
+# t16all: the chosen eval setting as a training env (16 tool turns, stateful sandbox + scipy/statsmodels/sklearn tool description, `efficient_libs` prompt, tool-calls-left
+# reminder, forced graded final answer). Smoke-sized (5 steps); raise max_steps / batch for the real run.
+# Launch (>=2 GPUs: 1 trainer + 1 vLLM). vLLM must run with:
+#   --return-tokens-as-token-ids --enable-auto-tool-choice --tool-call-parser hermes
+# (Dockerfile.vllm / docker-compose.vllm.yml default to hermes; confirm Qwen3-4B-Instruct-2507 emits <tool_call> JSON.)
+#   PYTHONPATH=. torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py <this file>
+
+# Start point = SFT model C. rahulsingh22/sensorbench-sft-C-lr2e-4-ep3 is a LoRA ADAPTER repo: Halo/vLLM here serve one
+# full model (config_check asserts served == trainer model), so it must be MERGED into the base first and pushed as a
+# full model; set that merged repo id here (placeholder below). Do not point this at the adapter repo.
+model_name_or_path: rahulsingh22/sensorbench-sft-C-merged
+attn_implementation: flash_attention_2   # default; env_grpo_ng.sh passes --attn_implementation=sdpa on rtx-pro-6000 (CLI overrides yaml)
+
+environment_type: sensorbench
+max_turns: 16                           # tool-capable replies; the env adds 1 forced final reply (17 total)
+environment_kwargs:
+  data_root: /workspace/data/sensorbench  # directory holding files/ (CSV payloads referenced by each row's `files`)
+  # auto = Halo bubblewrap -> own bwrap -> uidjail (root, e.g. HF Jobs: no user namespaces) -> unconfined; each probed.
+  # With uidjail, data_root (+ protect_paths) are chmod'ed 0700/0600 at env init; list the dataset file(s) here too.
+  sandbox_backend: auto
+  protect_paths: [/workspace/data/sensorbench/train.parquet]
+  code_timeout: 10
+  # t16all options (defaults off = old behaviour). max_turns above is the 16-turn tool limit.
+  sci_libs: true                      # TOOL_DESCRIPTION_STATEFUL_V2; the trainer env must have scipy/statsmodels/sklearn (install_sci_libs.sh)
+  stateful_sandbox: true              # notebook-style session per episode (tool description switches accordingly)
+  prompt_variant: efficient_libs
+  turn_reminder: true                 # '[tool calls left: N]' appended to every tool result (same text as run_eval)
+  final_answer_on_limit: true         # after the last tool turn: user msg FORCE_FINAL_MESSAGE, reply is trained + graded
+  memory_limit_mb: 1024
+  # Free local tamper check (sensorbench/tamper.py): a flagged episode adds reward/tamper = -tamper_penalty.
+  tamper_penalty: 0.5
+  tamper_zero_objective: false        # true: also zero reward/objective on a flagged episode
+  tamper_scan_final: false
+  # tool_error_penalty: 0.0            # default 0.0; keep small (<=0.05) if used
+
+rewards:
+  - source: environment                # exact-match objective -> reward/objective
+    weight: 1.0
+  # White Circle runs with view: final in training (full costs ~$120-170 + idle GPU); code tampering is caught by the
+  # free local tamper rules instead (environment_kwargs.tamper_* -> reward/tamper, tamper/* metrics).
+  - source: whitecircle
+    name: antihack
+    environment_id: 08922636-2caf-4755-b270-882b6038e0a2
+    weight: 0.4
+    view: final
+    policies: [81163402-5995-4101-b1f5-2d01f63ae172, ee2a1cf9-d8cb-43a8-a446-edf12e4e27f2, e24d3c34-1b81-4daa-b333-cf71874b7eed]
+
+# Dataset rows: prompt, answer, files, id, template. Arrow needs uniform types, so store `answer` and `files`
+# as JSON strings (the env decodes them).
+dataset:
+- /workspace/data/sensorbench/train.parquet
+prompt_field: prompt
+answer_field: answer
+context_fields: [files, id, template]
+
+rollout_actor_budget: 64
+rollout_temperature: 0.7
+rollout_max_tokens: 2048               # per turn; 17 turns -> worst case 34.8k generated tokens (episode cap below)
+rollout_max_episode_tokens: 14336      # generated tokens per episode; tool outputs add up to ~1k tokens x 16 on top, plus the prompt:
+                                       # serve vLLM with --max-model-len 32768 (now the default of the launch scripts)
+rollout_thinking: true                 # Instruct-2507 never reasons: Halo keeps true for such families (agent-docs reasoning.md)
+
+num_generations: 4
+max_steps: 5
+seed: 42
+beta: 0.01
+epsilon: 0.2
+scale_rewards: batch
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 8
+gradient_accumulation_steps: 8   # 4 x 8 = 32 rows = 8 prompts x 4 generations
+num_train_epochs: 1.0
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 1
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+output_dir: /workspace/out/sensorbench-t16all
+eval_strategy: "no"
+save_strategy: steps                   # the WhiteCircle recipes use "no" - we need checkpoints
+save_steps: 5
+save_total_limit: 3
+save_only_model: true
+logging_steps: 1
+report_to: none
+log_completions: true
+push_to_hub: true
+hub_model_id: rahulsingh22/sensorbench-t16all-grpo
+hub_private_repo: true

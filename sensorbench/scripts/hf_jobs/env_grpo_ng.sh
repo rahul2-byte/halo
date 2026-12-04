@@ -37,7 +37,7 @@ set_vllm() { # flavor
     --weight-transfer-config '{"backend":"nccl"}' --moe-backend triton --return-tokens-as-token-ids
     --logprobs-mode processed_logprobs --enable-prefix-caching
     --enable-auto-tool-choice --tool-call-parser hermes
-    --max-model-len 16384 --gpu-memory-utilization "$VLLM_UTIL")
+    --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "$VLLM_UTIL")
 }
 set_vllm "$VLLM_FLAVOR"
 # Launch order: the scarcer/pricier flavor first (the group is pinned to where its first job lands). Default trainer-first when

@@ -7,7 +7,7 @@ Needs DATA_REPO (+ HF_TOKEN) in the job env for steps 3-4. Exits non-zero on any
 Usage: config_check.py <config.yaml> [--key=value ...]   (the SAME extra args the trainer gets are parsed here)
 Network-group mode (HF_NETWORK_GROUP_PREFIX set, or SB_NETWORK_GROUP=1): the effective rollout server URL must not be
 localhost, and the online-only --vllm_server_host/--vllm_server_port must not be used (the env arm ignores them).
-Served-vLLM facts the offline checks compare against: SERVED_MODEL, VLLM_MAX_MODEL_LEN (default 16384).
+Served-vLLM facts the offline checks compare against: SERVED_MODEL, VLLM_MAX_MODEL_LEN (default 32768).
 """
 import sys
 from trl import GRPOConfig
@@ -278,7 +278,7 @@ def _():
         assert served_model == model_args.model_name_or_path, (
             f"vLLM serves {served_model!r} but the trainer model is {model_args.model_name_or_path!r}")
         print("  served model == trainer model:", served_model)
-    window = int(os.environ.get("VLLM_MAX_MODEL_LEN", "16384"))
+    window = int(os.environ.get("VLLM_MAX_MODEL_LEN", "32768"))
     tok = AutoTokenizer.from_pretrained(model_args.model_name_or_path)
     try:
         e = build_environment(env.environment_type, ENV_CONFIG)
