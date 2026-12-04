@@ -47,7 +47,7 @@ def build(ctx):
 
     prompt = (
         f"You are given {ctx.describe(names, 'sensor readings')} and {ctx.describe(assets_names, 'asset to region mapping')}. "
-        f"All timestamps are UTC ISO-8601; parse them as timezone-aware UTC. When an asset has duplicate {ctx.ts_col()} values, "
+        f"Timestamps are {ctx.ts_desc()}; treat them as UTC. When an asset has duplicate {ctx.ts_col()} values, "
         f"keep only the last occurrence in file order before any filtering. Exclude rows where {col} == -999 or {col} is NaN "
         f"before computing the time-weighted mean. Time-weighted mean per asset = sum over consecutive kept points of "
         f"({col}_i + {col}_{{i+1}})/2 * (t_{{i+1}} - t_i in seconds) divided by total seconds spanned; assets with fewer "

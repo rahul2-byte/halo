@@ -118,7 +118,7 @@ def build(ctx):
         f"the single pair with the maximum rate. Tie-break by earliest later timestamp, then lexicographically smallest "
         f"asset id. Return the later-reading timestamp of that pair in UTC ISO-8601 format like 2025-03-04T17:05:09Z."
     )
-    return ctx.task(ID, prompt, p, ATYPE, unit)
+    return ctx.task(ID, prompt, p, ATYPE, None)
 
 
 def reference(tb, p):

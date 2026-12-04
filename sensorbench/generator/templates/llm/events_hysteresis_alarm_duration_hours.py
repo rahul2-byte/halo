@@ -43,7 +43,10 @@ def build(ctx):
               f"remaining readings by timestamp. An alarm state is entered when `{col}` rises to or above {enter_thresh} "
               f"and is cleared only when it later falls to or below {exit_thresh}. The initial state is 'normal' (not in alarm). "
               f"Compute the total time spent in the alarm state, treating each reading as a step function that holds until the next valid timestamp. "
-              f"Sum all durations where the state is alarm, convert seconds to hours, and round to 3 decimal places. If the asset never enters the alarm state, return 0.0.")
+              f"Sum all durations where the state is alarm, convert seconds to hours, and round to 3 decimal places. If the asset never enters the alarm state, return 0.0. "
+              f"The last valid reading has no later timestamp: if the asset is still in the alarm state at the last valid reading, "
+              f"count the alarm duration up to that last valid reading's timestamp (and no further), and a final reading on its own "
+              f"cannot start an alarm.")
     return ctx.task(ID, prompt, p, ATYPE, "hours")
 
 def reference(tb, p):
