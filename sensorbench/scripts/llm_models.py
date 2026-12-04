@@ -4,10 +4,12 @@ from __future__ import annotations
 NEBIUS_URL = "https://api.tokenfactory.nebius.com/v1/"
 MISTRAL_URL = "https://api.mistral.ai/v1"
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
+BASETEN_URL = "https://inference.baseten.co/v1"
 PROVIDERS = {
     "nebius": dict(url=NEBIUS_URL, key="NEBIUS_API_KEY"),
     "mistral": dict(url=MISTRAL_URL, key="MISTRAL_API_KEY"),
     "openrouter": dict(url=OPENROUTER_URL, key="OPENROUTER_API_KEY"),
+    "baseten": dict(url=BASETEN_URL, key="BASETEN_API_KEY", auth_scheme="Api-Key"),  # header: Authorization: Api-Key <key>
 }
 # (provider, model) -> USD per 1M tokens (input, output, cached input); cached defaults to the input price when unknown
 PRICES = {

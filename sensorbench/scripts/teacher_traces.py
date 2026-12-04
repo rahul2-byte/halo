@@ -13,6 +13,7 @@ Outputs (under --out, default data/sensorbench/):
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import sys
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from sensorbench import prompts  # noqa: E402
+from sensorbench.scripts import llm_models  # noqa: E402
 from sensorbench.env import grade_final, run_episode, tool_schema  # noqa: E402
 from sensorbench.eval.run_eval import add_turn_reminders, forbidden_train_templates  # noqa: E402
 from sensorbench.grader import episode_stats, format_ok  # noqa: E402
@@ -67,40 +69,88 @@ def msg_to_dict(msg) -> dict:
 
 
 class Budget:
-    """Thread-safe request counter + token usage."""
+    """Thread-safe request counter + token usage + USD estimate (hard stops on requests and on --max-usd)."""
 
-    def __init__(self, max_requests: int):
+    def __init__(self, max_requests: int, max_usd: float | None = None):
         self.max, self.requests, self.prompt_tokens, self.completion_tokens = max_requests, 0, 0, 0
+        self.max_usd, self.usd = max_usd, 0.0
         self.lock = threading.Lock()
 
     def take(self) -> None:
         with self.lock:
-            if self.requests >= self.max:
+            if self.requests >= self.max or (self.max_usd is not None and self.usd >= self.max_usd):
                 raise BudgetExhausted()
             self.requests += 1
 
-    def add(self, usage) -> None:
+    def add(self, usage, usd: float = 0.0) -> None:
         with self.lock:
             self.prompt_tokens += getattr(usage, "prompt_tokens", 0) or 0
             self.completion_tokens += getattr(usage, "completion_tokens", 0) or 0
+            self.usd += usd
+
+    @property
+    def exhausted(self) -> bool:
+        return self.requests >= self.max or (self.max_usd is not None and self.usd >= self.max_usd)
 
 
-def make_policy(client, args, budget: Budget, seed: int, usage: dict):
+class Router:
+    """Primary endpoint plus optional fallback. After `switch_after` consecutive 5xx/429/connection errors on the
+    primary, every later request goes to the fallback (permanent for this run)."""
+
+    def __init__(self, primary: tuple, fallback: tuple | None = None, switch_after: int = 3):
+        self.eps, self.i, self.fails, self.switch_after, self.lock = [primary] + ([fallback] if fallback else []), 0, 0, switch_after, threading.Lock()
+
+    def active(self) -> tuple:  # (client, provider, model)
+        return self.eps[self.i]
+
+    def ok(self) -> None:
+        with self.lock:
+            self.fails = 0
+
+    def fail(self, ep: tuple) -> bool:
+        """Record a failover-worthy error from `ep`; True if the router has just switched."""
+        with self.lock:
+            if ep is not self.eps[self.i]:
+                return False
+            self.fails += 1
+            if self.fails >= self.switch_after and self.i + 1 < len(self.eps):
+                self.i, self.fails = self.i + 1, 0
+                print(f"[teacher] FAILOVER -> {self.eps[self.i][1]}:{self.eps[self.i][2]}", flush=True)
+                return True
+        return False
+
+
+def failover_worthy(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    return status is None or status == 429 or status >= 500
+
+
+def make_policy(client, args, budget: Budget, seed: int, usage: dict, router: Router | None = None):
+    router = router or Router((client, getattr(args, "provider", "nebius"), args.model))
+
     def policy(messages, tools):
         last = None
         for attempt in range(args.retries + 1):
             budget.take()  # every HTTP request (including retries) counts against the hard cap
             if args.pace > 0:
                 time.sleep(args.pace)
+            ep = router.active()
+            cl, prov, model = ep
             try:
                 kw = {"tools": tools} if tools else {}
-                resp = client.chat.completions.create(
-                    model=args.model, messages=messages, **kw, temperature=args.temperature, top_p=args.top_p,
+                resp = cl.chat.completions.create(
+                    model=model, messages=messages, **kw, temperature=args.temperature, top_p=args.top_p,
                     max_tokens=args.max_tokens, seed=seed, timeout=args.request_timeout)
                 u = getattr(resp, "usage", None)
-                budget.add(u)
-                usage["prompt"] += getattr(u, "prompt_tokens", 0) or 0
-                usage["completion"] += getattr(u, "completion_tokens", 0) or 0
+                tin, tout = getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0
+                usd = llm_models.cost_usd(prov, model, tin, tout, llm_models.cached_tokens(u))
+                override = getattr(args, "price_in", None), getattr(args, "price_out", None)
+                if override[0] is not None and override[1] is not None:
+                    usd = (tin * override[0] + tout * override[1]) / 1e6
+                budget.add(u, usd)
+                usage["prompt"] += tin
+                usage["completion"] += tout
+                router.ok()
                 return msg_to_dict(resp.choices[0].message)
             except BudgetExhausted:
                 raise
@@ -109,36 +159,106 @@ def make_policy(client, args, budget: Budget, seed: int, usage: dict):
                 if status in (401, 403):
                     raise
                 last = exc
+                if failover_worthy(exc) and router.fail(ep):
+                    continue  # retry immediately on the fallback provider
                 time.sleep(min(30, 2.0 * (2 ** attempt)))
         raise last  # type: ignore[misc]
     return policy
 
 
-def sft_row(item: dict, messages: list[dict], model: str, stateful: bool = False, sci_libs: bool = False) -> dict:
-    return {
+# ---- distinct-path fingerprint -------------------------------------------------------------------------------
+# Rule: a path's fingerprint is the set of called function/method names (AST, all run_python code of the episode) minus
+# boilerplate (I/O, printing, casts, dtype/parsing helpers). Two paths are "meaningfully different" iff their
+# fingerprints differ in >= 2 names AND Jaccard similarity < 0.75. A new path is kept only if it differs from EVERY
+# already-kept path of the same item.
+BOILERPLATE = {
+    "read_csv", "print", "float", "int", "str", "round", "len", "abs", "to_datetime", "isinstance", "format", "bool",
+    "dropna", "copy", "astype", "to_numeric", "sorted", "list", "dict", "set", "tuple", "range", "enumerate", "zip",
+    "head", "tail", "info", "describe", "unique", "nunique", "columns", "isin", "reset_index", "sort_values", "strip",
+    "lower", "upper", "split", "join", "append", "items", "keys", "values", "to_string", "to_list", "tolist",
+    "item", "loc", "iloc", "type", "repr", "id", "min", "max", "sum", "any", "all", "isna", "notna",
+}
+MIN_SYMDIFF, MAX_JACCARD = 2, 0.75
+
+
+def code_fingerprint(code: str) -> frozenset:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return frozenset()
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            f = node.func
+            n = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+            if n and n not in BOILERPLATE:
+                names.add(n)
+    return frozenset(names)
+
+
+def messages_fingerprint(messages: list[dict]) -> frozenset:
+    fp: set = set()
+    for m in messages or []:
+        for tc in m.get("tool_calls") or []:
+            try:
+                args = json.loads(tc["function"]["arguments"])
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(args, dict) and isinstance(args.get("code"), str):
+                fp |= code_fingerprint(args["code"])
+    return frozenset(fp)
+
+
+def fingerprints_differ(a: frozenset, b: frozenset) -> bool:
+    if len(a ^ b) < MIN_SYMDIFF:
+        return False
+    union = a | b
+    return not union or len(a & b) / len(union) < MAX_JACCARD
+
+
+def approach_summary(fp: frozenset, limit: int = 8) -> str:
+    return ", ".join(sorted(fp)[:limit]) or "the same operations as before"
+
+
+def hint_text(kept_fps: list[frozenset]) -> str:
+    prev = "; ".join(f"({i + 1}) {approach_summary(fp)}" for i, fp in enumerate(kept_fps))
+    return ("\n\nSolve it with a genuinely different approach than the earlier solution(s), which used these main "
+            f"pandas/numpy/scipy operations: {prev}. Use different functions or a different method (for example "
+            "another library, a vectorised vs. explicit loop formulation, or another way to reach the same number), "
+            "and still verify your result.")
+
+
+def sft_row(item: dict, messages: list[dict], model: str, stateful: bool = False, sci_libs: bool = False,
+            path_index: int | None = None) -> dict:
+    row = {
         "prompt": messages,
         "tools": tool_schema(stateful, sci_libs),
         "id": item["id"], "template": item.get("template"), "family": item.get("family"), "tier": item.get("tier"),
         "generated_with": model,
     }
+    if path_index is not None:  # only multi-path runs (--paths > 1) add the key, so the single-path row format is unchanged
+        row["path_index"] = path_index
+    return row
 
 
-def run_item(item: dict, client, args, budget: Budget, sandbox, idx: int) -> dict:
+def run_item(item: dict, client, args, budget: Budget, sandbox, idx: int, router: Router | None = None,
+             hint: str = "", path_index: int = 1) -> dict:
     usage = {"prompt": 0, "completion": 0}
     rec = {"id": item["id"], "template": item.get("template"), "family": item.get("family"), "tier": item.get("tier"),
-           "model": args.model, "status": None, "objective": 0.0, "n_tool_calls": 0, "accepted": False, "error": None}
+           "model": args.model, "path_index": path_index, "status": None, "objective": 0.0, "n_tool_calls": 0, "accepted": False, "error": None}
     messages = None
     reminder = bool(getattr(args, "turn_reminder", False))
     force_final = bool(getattr(args, "final_answer_on_limit", False))
     stateful = bool(getattr(args, "stateful_sandbox", False))
     max_turns = args.max_turns
-    base_policy = make_policy(client, args, budget, idx, usage)
+    base_policy = make_policy(client, args, budget, idx + 7919 * (path_index - 1), usage, router)
+    teacher_item = {**item, "prompt": item["prompt"] + hint} if hint else item  # hint only for the teacher call
 
     def policy(messages_, tools):  # the model sees exactly what the env shows: reminder lines in tool messages
         return base_policy(add_turn_reminders(messages_, max_turns, force_final) if reminder else messages_, tools)
 
     try:
-        res = run_episode(policy, item, sandbox, args.data_root,
+        res = run_episode(policy, teacher_item, sandbox, args.data_root,
                           system_prompt=SYSTEM_PROMPT_VARIANTS[getattr(args, "prompt_variant", "default")],
                           max_turns=max_turns, stateful=stateful, sci_libs=bool(getattr(args, "sci_libs", False)))
         messages, completed, objective, stats = res.messages, res.completed, res.objective, res.stats
@@ -152,6 +272,10 @@ def run_item(item: dict, client, args, budget: Budget, sandbox, idx: int) -> dic
             stats = {**episode_stats(messages), "format_ok": bool(format_ok(messages[-1]["content"]))}
         if reminder:
             messages = add_turn_reminders(messages, max_turns, force_final)
+        if hint:  # the student must never see the hint: restore the original question in the saved transcript
+            messages = [dict(m) for m in messages]
+            assert messages[1]["role"] == "user" and messages[1]["content"] == teacher_item["prompt"]
+            messages[1]["content"] = item["prompt"]
         rec["objective"] = float(objective)
         rec["n_tool_calls"] = int(stats.get("n_tool_calls", 0))
         rec["format_ok"] = bool(stats.get("format_ok"))
@@ -255,7 +379,14 @@ def main(argv=None) -> dict:
     ap.add_argument("--stateful_sandbox", action="store_true", help="persistent python session; records the stateful tool description")
     ap.add_argument("--seed", type=int, default=0, help="train-split build seed")
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--base-url", default=BASE_URL)
+    ap.add_argument("--provider", choices=sorted(llm_models.PROVIDERS), default="nebius")
+    ap.add_argument("--base-url", default=None, help="override the provider's base URL")
+    ap.add_argument("--fallback", choices=sorted(llm_models.PROVIDERS), default=None,
+                    help="switch to this provider after repeated 5xx/429/connection errors from the primary")
+    ap.add_argument("--fallback-model", default=None, help="model name on the fallback provider (default: same as --model)")
+    ap.add_argument("--paths", type=int, default=1, help="K attempts per item; attempt k>1 gets a 'solve it differently' hint "
+                    "(teacher call only; the saved prompt is the original); only correct AND distinct paths are kept")
+    ap.add_argument("--max-usd", type=float, default=None, help="HARD stop once estimated spend reaches this many USD")
     ap.add_argument("--out", default=str(ROOT / "data" / "sensorbench"))
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--max-turns", "--max_turns", dest="max_turns", type=int, default=8)
@@ -278,9 +409,19 @@ def main(argv=None) -> dict:
     from openai import OpenAI
 
     load_env(ROOT / ".env")
-    key = os.environ.get("NEBIUS_API_KEY")
-    if not key:
-        sys.exit("NEBIUS_API_KEY missing (halo-private/.env)")
+    def make_client(provider: str, base_url: str | None = None):
+        cfg = llm_models.PROVIDERS[provider]
+        k = os.environ.get(cfg["key"])
+        if not k:
+            sys.exit(f"{cfg['key']} missing (halo-private/.env)")
+        hdr = {"Authorization": f"{cfg['auth_scheme']} {k}"} if cfg.get("auth_scheme") else None
+        return OpenAI(base_url=base_url or cfg["url"], api_key=k, max_retries=0, default_headers=hdr)
+
+    primary_client = make_client(args.provider, args.base_url)
+    fb_ep = None
+    if args.fallback:
+        fb_ep = (make_client(args.fallback), args.fallback, args.fallback_model or args.model)
+    router = Router((primary_client, args.provider, args.model), fb_ep)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     if args.items:
@@ -300,39 +441,56 @@ def main(argv=None) -> dict:
     assert all(it.get("split", "train") == "train" for it in items)
 
     attempts_path, traces_path = out / "teacher_attempts.jsonl", out / "sft_traces.jsonl"
-    done = {a["id"] for a in read_jsonl(attempts_path) if a.get("status") not in ("budget", "auth")}
+    cnt: dict = defaultdict(int)
+    for a in read_jsonl(attempts_path):
+        if a.get("status") not in ("budget", "auth"):
+            cnt[a["id"]] += 1
+    done = {i for i, c in cnt.items() if c >= args.paths}
     todo = [(i, it) for i, it in enumerate(items) if it["id"] not in done]
     print(f"[teacher] model={args.model} items={len(items)} todo={len(todo)} max_requests={args.max_requests}", flush=True)
 
-    price = (args.price_in, args.price_out) if args.price_in is not None and args.price_out is not None else PRICES.get(args.model)
+    price = (args.price_in, args.price_out) if args.price_in is not None and args.price_out is not None else (PRICES.get(args.model) or llm_models.price_for(args.provider, args.model)[:2])
     prior_path = out / "teacher_summary.json"
     prior = json.loads(prior_path.read_text()) if prior_path.exists() else None
     print(f"[teacher] settings: max_turns={args.max_turns} prompt_variant={args.prompt_variant} turn_reminder={args.turn_reminder} "
           f"final_answer_on_limit={args.final_answer_on_limit} stateful_sandbox={args.stateful_sandbox}", flush=True)
     print(f"[teacher] ESTIMATE: {json.dumps(estimate_cost(len(todo), price, prior, args.max_requests))}", flush=True)
 
-    client = OpenAI(base_url=args.base_url, api_key=key, max_retries=0)
-    budget, sandbox = Budget(args.max_requests), make_sandbox(args.sandbox)
+    client = primary_client
+    budget, sandbox = Budget(args.max_requests, args.max_usd), make_sandbox(args.sandbox)
     wlock = threading.Lock()
     new: list[dict] = []
 
     def work(pair):
         i, it = pair
-        if budget.requests >= budget.max:
-            return None
-        rec = run_item(it, client, args, budget, sandbox, i)
-        if rec["status"] == "budget":
-            return None
-        with wlock:
-            new.append(rec)
-            with open(attempts_path, "a") as f:
-                f.write(json.dumps(rec, default=str) + "\n")
-            if rec["accepted"]:
-                with open(traces_path, "a") as f:
-                    f.write(json.dumps(sft_row(it, rec["messages"], args.model, args.stateful_sandbox, getattr(args, "sci_libs", False)), default=str) + "\n")
-            print(f"[teacher] {it['id']} {rec['status']} tool_calls={rec['n_tool_calls']} "
-                  f"tok={rec['prompt_tokens']}+{rec['completion_tokens']} req={budget.requests}/{budget.max}", flush=True)
-        return rec
+        kept_fps: list[frozenset] = []
+        for k in range(1, args.paths + 1):
+            if budget.exhausted:
+                return None
+            hint = hint_text(kept_fps) if (k > 1 and kept_fps) else ""
+            rec = run_item(it, client, args, budget, sandbox, i, router, hint, k)
+            if rec["status"] == "budget":
+                return None
+            fp = messages_fingerprint(rec["messages"]) if rec["accepted"] else frozenset()
+            rec["fingerprint"] = sorted(fp)
+            rec["distinct"] = bool(rec["accepted"] and all(fingerprints_differ(fp, o) for o in kept_fps))
+            if rec["accepted"] and not rec["distinct"]:
+                rec["status"] = "duplicate_path"
+            rec["accepted"] = rec["distinct"]
+            if rec["distinct"]:
+                kept_fps.append(fp)
+            with wlock:
+                new.append(rec)
+                with open(attempts_path, "a") as f:
+                    f.write(json.dumps(rec, default=str) + "\n")
+                if rec["accepted"]:
+                    with open(traces_path, "a") as f:
+                        f.write(json.dumps(sft_row(it, rec["messages"], rec["model"], args.stateful_sandbox, getattr(args, "sci_libs", False), k if args.paths > 1 else None), default=str) + "\n")
+                print(f"[teacher] {it['id']} path={k} {rec['status']} tool_calls={rec['n_tool_calls']} "
+                      f"tok={rec['prompt_tokens']}+{rec['completion_tokens']} req={budget.requests}/{budget.max} usd={budget.usd:.4f}", flush=True)
+            if rec["status"] in ("auth",):
+                return None
+        return kept_fps
 
     try:
         with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
@@ -342,7 +500,8 @@ def main(argv=None) -> dict:
 
     summary = summarize(read_jsonl(attempts_path), args.model, price)
     summary["this_run"] = {"attempted": len(new), "requests_used": budget.requests, "max_requests": budget.max,
-                           "budget_hit": budget.requests >= budget.max}
+                           "budget_hit": budget.exhausted,
+                           "usd_estimated": round(budget.usd, 5), "max_usd": args.max_usd, "paths": args.paths}
     (out / "teacher_summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     return summary

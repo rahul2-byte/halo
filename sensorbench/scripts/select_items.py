@@ -68,6 +68,48 @@ def select(rows: list[dict], sft_ids: set, c_per_template: dict, v1_train: set, 
     return teacher, pick(rest, take, seed + 1)
 
 
+def merge_per_template(*per: dict) -> dict:
+    """Pool several per_template summaries ({t: {accuracy, n}}) into one, weighting accuracy by n."""
+    acc: dict = {}
+    for d in per:
+        for t, v in d.items():
+            a = acc.setdefault(t, [0.0, 0])
+            a[0] += v["accuracy"] * v["n"]
+            a[1] += v["n"]
+    return {t: {"accuracy": a[0] / a[1] if a[1] else 1.0, "n": a[1]} for t, a in acc.items()}
+
+
+def select_v3(rows: list[dict], traced_ids: set, c_per_template: dict, v1_train: set, train_v2: set, forbidden: set,
+              n_new: int = 50, n_weak: int = 25, weak_below: float = 0.80, seed: int = 0) -> list[dict]:
+    """teacher_set_v3: n_new items for every train template not in v1 (the 13 new ones) + n_weak for every other
+    train template whose pooled model-C accuracy < weak_below; ids in `traced_ids` and held-out templates excluded."""
+    pools: dict = {}
+    for r in rows:
+        if r["id"] in traced_ids or r["template"] in forbidden or r["template"] not in train_v2:
+            continue
+        pools.setdefault(r["template"], []).append(r)
+    quota = {}
+    for t in sorted(train_v2):
+        if t in forbidden:
+            continue
+        if t not in v1_train:
+            quota[t] = n_new
+        elif c_per_template.get(t, {}).get("accuracy", 1.0) < weak_below:
+            quota[t] = n_weak
+    return pick(pools, quota, seed)
+
+
+def read_trace_ids(path: Path) -> set:
+    p = Path(path)
+    if not p.exists():
+        return set()
+    out = set()
+    for r in read_jsonl(p):
+        out.add(r.get("id") or r.get("task_id") or (r.get("meta") or {}).get("id"))
+    out.discard(None)
+    return out
+
+
 def write_set(rows: list[dict], name: str, out: Path):
     jl = out / f"{name}.jsonl"
     jl.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), newline="\n")
@@ -82,7 +124,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data/sensorbench_v2", help="dir with train.jsonl and files/")
     ap.add_argument("--sft", default="data/sensorbench/sft_traces.jsonl")
-    ap.add_argument("--c-result", required=True, help="eval-split result.json of model C (summary.per_template)")
+    ap.add_argument("--v3", action="store_true", help="write teacher_set_v3.jsonl (50/new template + 25/weak template)")
+    ap.add_argument("--traced", nargs="*", default=[], help="extra trace jsonls whose ids are excluded (v3)")
+    ap.add_argument("--c-result", required=True, nargs="+", help="eval-split result.json of model C (summary.per_template)")
     ap.add_argument("--n-new", type=int, default=60)
     ap.add_argument("--n-weak", type=int, default=40)
     ap.add_argument("--n-self", type=int, default=1500)
@@ -94,7 +138,18 @@ def main(argv=None):
     rows = read_jsonl(data / "train.jsonl")
     sft = {r.get("id") or r.get("task_id") or (r.get("meta") or {}).get("id") for r in read_jsonl(Path(a.sft))}
     sft.discard(None)
-    per = json.loads(Path(a.c_result).read_text())["summary"]["per_template"]
+    per = merge_per_template(*[json.loads(Path(f).read_text())["summary"]["per_template"] for f in a.c_result])
+    if a.v3:
+        traced = read_trace_ids(Path(a.sft))
+        for f in a.traced:
+            traced |= read_trace_ids(Path(f))
+        rows3 = select_v3(rows, traced, per, set(TRAIN_TEMPLATES), set(TRAIN_V2), forbidden_train_templates())
+        write_set(rows3, "teacher_set_v3", data)
+        c = Counter(r["template"] for r in rows3)
+        print(f"== teacher_set_v3: {len(rows3)} items, {len(c)} templates (traced ids excluded: {len(traced)})")
+        for t in sorted(c):
+            print(f"  {t:70s} {c[t]:4d}")
+        return
     teacher, selfd = select(rows, sft, per, set(TRAIN_TEMPLATES), set(TRAIN_V2), forbidden_train_templates(),
                             a.n_new, a.n_weak, n_self=a.n_self)
     assert not ({r["id"] for r in teacher} & {r["id"] for r in selfd})
