@@ -9,7 +9,7 @@ Stages (resumable; state lives in runs/template_expansion/):
   paraphrase mistral-small writes style variants per prompt skeleton; programmatic fidelity checks
   build      v2 splits into data/sensorbench/v2/
   report     runs/template_expansion.md
-Caps: Mistral <= $4.5 and Nebius <= $4.5 (conservative list prices), concurrency <= 4, every call is logged.
+Caps: --cap-mistral / --cap-nebius, default $4.5 each, counting all logged spend (conservative list prices), concurrency <= 4, every call is logged.
 """
 from __future__ import annotations
 
@@ -88,11 +88,27 @@ def load_env():
                 os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
 
 
+def logged_spend() -> dict:
+    """USD recomputed from every call ever logged in calls.jsonl (survives a lost or reset spend.json)."""
+    out = {"mistral": 0.0, "nebius": 0.0}
+    f = WORK / "calls.jsonl"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            if not line.strip():
+                continue
+            c = json.loads(line)
+            pi, po = PRICE.get(c["model"], (0.0, 0.0))
+            out[c["provider"]] = out.get(c["provider"], 0.0) + (c["in"] * pi + c["out"] * po) / 1e6
+    return out
+
+
 def spend_state() -> dict:
     f = WORK / "spend.json"
     base = {"mistral": {"calls": 0, "in": 0, "out": 0, "usd": 0.0}, "nebius": {"calls": 0, "in": 0, "out": 0, "usd": 0.0}}
     if f.exists():
         base.update(json.loads(f.read_text()))
+    for prov, usd in logged_spend().items():
+        base[prov]["usd"] = max(base[prov]["usd"], round(usd, 5))
     return base
 
 
@@ -172,9 +188,75 @@ SPEC_SYS = ("You design question types for SensorBench, a benchmark where an ana
             "that timestamps are UTC, tie-breaking, inclusive/exclusive bounds and missing-value handling explicitly.")
 
 
+def existing_template_lines(specs: dict) -> list:
+    """`id: one-line description` for every v1 template and every v2 spec/candidate already known."""
+    lines = {}
+    try:
+        from sensorbench.generator.templates import ALL_TEMPLATES
+        for tid, t in ALL_TEMPLATES.items():
+            doc = (inspect.getdoc(t.build) or "").splitlines()
+            lines[tid] = doc[0] if doc else f"{t.family} {t.tier} ({t.atype})"
+    except Exception:  # noqa: BLE001
+        pass
+    for s in specs.values():
+        lines[f"{s.get('family')}.{s.get('name')}"] = str(s.get("title") or s.get("concept", ""))[:110]
+    for path in sorted(CAND.glob("*.py")):
+        fam, _, name = path.stem.partition("_")
+        lines.setdefault(f"{fam}.{name}", "candidate module")
+    return [f"{k}: {v}" for k, v in sorted(lines.items())]
+
+
+def more_families_prompt(k: int, existing: list) -> str:
+    return (f"Existing families (do not reuse their topics): {', '.join(FAMILIES)}.\n"
+            f"ALL existing templates (id: description). Every new question type must be clearly DIFFERENT from all of them:\n"
+            + "\n".join(existing) + f"\n\nPropose exactly {k} NEW question types, each in a NEW family (snake_case family name "
+            f"not in the list above; several types may share a new family) and mixing tiers (easy, medium, hard). Return JSON "
+            f"{{\"specs\": [{{\"family\": snake_case, \"family_description\": one line, \"tier\": easy|medium|hard, "
+            f"\"name\": snake_case_identifier, \"title\": str, \"concept\": 2-4 sentences describing data (columns, noise to "
+            f"inject, how many assets) and the exact computation, \"answer_type\": int|float|str|timestamp|list[str], "
+            f"\"unit\": str or null, \"rules\": [explicit rules the question text must state], \"parameters\": [what the "
+            f"sampler randomises]}}]}}")
+
+
+def parse_new_specs(obj, existing_ids: set, proposer: str) -> dict:
+    """Validated new specs keyed `family.tier.name`; invalid or duplicate-id entries are dropped."""
+    out = {}
+    snake = re.compile(r"^[a-z][a-z0-9_]*$")
+    for s in (obj or {}).get("specs", []):
+        if not isinstance(s, dict):
+            continue
+        fam, name, tier = s.get("family"), s.get("name"), s.get("tier")
+        if not (isinstance(fam, str) and isinstance(name, str) and snake.match(fam) and snake.match(name)):
+            continue
+        if tier not in TIERS or fam in FAMILIES or f"{fam}.{name}" in existing_ids:
+            continue
+        if not s.get("concept") or s.get("answer_type") not in ("int", "float", "str", "timestamp", "list[str]"):
+            continue
+        existing_ids.add(f"{fam}.{name}")
+        out[f"{fam}.{tier}.{name}"] = {**s, "proposer": proposer}
+    return out
+
+
+def stage_more_families(a, out: dict):
+    """Ask for a.more_families NEW question types and append them to `out` (existing specs untouched)."""
+    model = "mistral-large-latest"
+    existing = existing_template_lines(out)
+    ids = {line.split(":", 1)[0] for line in existing}
+    txt = chat(model, [{"role": "system", "content": SPEC_SYS},
+                       {"role": "user", "content": more_families_prompt(a.more_families, existing)}],
+               json_mode=True, max_tokens=900 * a.more_families, temperature=0.9, tag="specs:more")
+    new = parse_new_specs(json_obj(txt), ids, model)
+    out.update({k: v for k, v in new.items() if k not in out})
+    (WORK / "specs.json").write_text(json.dumps(out, indent=1))
+    print(f"added {len(new)} new specs (asked {a.more_families}): {sorted(new)}")
+
+
 def stage_specs(a):
     load_env()
     out = json.loads((WORK / "specs.json").read_text()) if (WORK / "specs.json").exists() else {}
+    if a.more_families:
+        stage_more_families(a, out)
+        return
     for fam, desc in FAMILIES.items():
         for tier, model in (("easy", "mistral-large-latest"), ("medium", "mistral-large-latest"), ("hard", DEEPSEEK)):
             key = f"{fam}.{tier}"
@@ -836,7 +918,12 @@ def main(argv=None):
     ap.add_argument("--solver-repair", action="store_true")
     ap.add_argument("--sample", type=int, default=40)
     ap.add_argument("--max-skel", type=int, default=10)
+    ap.add_argument("--cap-mistral", type=float, default=CAP["mistral"], help="USD cap incl. all previously logged spend")
+    ap.add_argument("--cap-nebius", type=float, default=CAP["nebius"], help="USD cap incl. all previously logged spend")
+    ap.add_argument("--more-families", type=int, default=0, metavar="K",
+                    help="specs stage: propose K NEW families/types distinct from all existing ones, appended to specs.json")
     a = ap.parse_args(argv)
+    CAP["mistral"], CAP["nebius"] = a.cap_mistral, a.cap_nebius
     {"specs": stage_specs, "schemas": stage_schemas, "code": stage_code, "verify": stage_verify, "repair": stage_repair,
      "accept": stage_accept, "paraphrase": stage_paraphrase}[a.stage](a)
     print(json.dumps({k: round(v["usd"], 3) for k, v in spend_state().items()}))
