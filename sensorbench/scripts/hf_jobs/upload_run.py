@@ -1,6 +1,6 @@
 """Keep an eval run: print the first 3 trajectories to stdout and upload the run dir to a PRIVATE dataset repo.
 
-    python upload_run.py <out_dir> <model_id>
+    python upload_run.py <out_dir> <model_id> [eval.sh args, for --split]
 
 Never raises (best effort, always exit 0). Trajectories contain gold answers, so a public repo is refused.
 """
@@ -15,8 +15,19 @@ from pathlib import Path
 REPO = "rahulsingh22/sensorbench-runs"
 
 
+def split_name(argv: list[str]) -> str:
+    """The --split value from the eval.sh args (default 'eval'); it is the top-level folder of the upload."""
+    for i, a in enumerate(argv):
+        if a == "--split" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--split="):
+            return a.split("=", 1)[1]
+    return "eval"
+
+
 def main() -> None:
     out, model = Path(sys.argv[1]), sys.argv[2]
+    split = split_name(sys.argv[3:])
     traj = out / "trajectories.jsonl"
     if not traj.exists():  # LoRA sweep: per-run subdirs (base/, <adapter>/)
         traj = next(iter(sorted(out.glob("*/trajectories.jsonl"))), traj)
@@ -47,7 +58,7 @@ def main() -> None:
         log = out / "vllm.log"
         if log.exists():
             (stage / "vllm.log.tail").write_text("\n".join(log.read_text(errors="replace").splitlines()[-300:]))
-        path = f"eval/{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{model.split('/')[-1]}"
+        path = f"{split}/{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{model.split('/')[-1]}"
         api.upload_folder(folder_path=str(stage), path_in_repo=path, repo_id=REPO, repo_type="dataset")
         print(f"[upload_run] uploaded to dataset {REPO} at {path}", flush=True)
     except Exception as exc:  # noqa: BLE001

@@ -48,3 +48,44 @@ def test_write_sweep_summary(tmp_path):
     assert saved["bad"]["status"] == "failed" and saved["bad"]["accuracy"] == 0.1
     assert saved["crashed"] == {"rc": 1, "status": "failed", "accuracy": None}
     assert saved["late"]["status"] == "skipped" and saved["late"]["rc"] is None
+
+
+def test_parse_eval_variants():
+    r = _bash('parse_eval_variants "t8=; t16=--max_turns 16 ;t16e=--max_turns 16 --prompt_variant efficient --turn_reminder;"')
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == ["t8\t", "t16\t--max_turns 16",
+                                     "t16e\t--max_turns 16 --prompt_variant efficient --turn_reminder"]
+
+
+@pytest.mark.parametrize("spec", ["noequals", "=--max_turns 2", "a b=--x", "a=;a=--y", "a_b=--x"])
+def test_parse_eval_variants_rejects(spec):
+    r = _bash(f'parse_eval_variants "{spec}"')
+    assert r.returncode != 0 and "EVAL_VARIANTS" in r.stderr
+
+
+def test_select_models():
+    assert _bash('select_models "A C"').stdout.split() == ["base", "A", "C"]
+    assert _bash('select_models "A C" "" 1').stdout.split() == ["A", "C"]
+    assert _bash('select_models "A B C" "C,base"').stdout.split() == ["base", "C"]
+    r = _bash('select_models "A" "Z"')
+    assert r.returncode != 0 and "RUN_MODELS" in r.stderr
+    assert _bash('select_models "" "" 1').returncode != 0
+
+
+def test_summary_records_cost_columns(tmp_path):
+    (tmp_path / "base__t8").mkdir()
+    (tmp_path / "base__t8" / "result.json").write_text(json.dumps({
+        "summary": {"accuracy_mean": 0.5, "avg_tool_calls": 3.5, "avg_completion_tokens": 1200.0, "n_episodes": 4},
+        "status": {"ok": True}}))
+    r = _bash(f'write_sweep_summary "{tmp_path}" base__t8:0')
+    assert r.returncode == 0, r.stderr
+    row = json.loads((tmp_path / "sweep_summary.json").read_text())["base__t8"]
+    assert row["avg_tool_calls"] == 3.5 and row["avg_completion_tokens"] == 1200.0 and row["status"] == "ok"
+
+
+def test_upload_prefix_is_split():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("upload_run", EVAL_SH.parent / "hf_jobs" / "upload_run.py")
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    assert m.split_name(["--out", "/x", "--split", "unseen", "--n", "5"]) == "unseen"
+    assert m.split_name(["--split=fresh"]) == "fresh" and m.split_name(["--n", "5"]) == "eval"

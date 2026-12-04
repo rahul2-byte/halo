@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from sensorbench import prompts
-from sensorbench.env import run_episode
+from sensorbench.env import grade_final, run_episode
+from sensorbench.grader import episode_stats, format_ok
 from sensorbench.sandbox import SandboxInfraError, harden_paths, make_sandbox
 
 DEFAULT_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}
@@ -42,6 +43,32 @@ def heldout_templates(split: str | None = None) -> set[str]:
         return set(ALL_TEMPLATES) - set(TRAIN_TEMPLATES)
     except Exception:  # generator deps missing
         return set()
+
+
+def tool_calls_left(messages: list[dict], max_turns: int, forced_final: bool, upto: int) -> int:
+    """Tool calls the model may still make after the tool turn that ends at ``messages[upto]``.
+    run_episode gives max_turns replies; the last must be the answer unless a forced final reply follows."""
+    k = sum(1 for m in messages[:upto + 1] if m.get("role") == "assistant")
+    return max(0, max_turns - k - (0 if forced_final else 1))
+
+
+def reminder_line(n: int) -> str:
+    if n <= 0:
+        return "[tool calls left: 0] No tool calls left, answer now."
+    if n == 1:
+        return "[tool calls left: 1] This is the last tool call. Answer after it."
+    return f"[tool calls left: {n}]"
+
+
+def add_turn_reminders(messages: list[dict], max_turns: int, forced_final: bool = False) -> list[dict]:
+    """Copy of ``messages`` with a reminder line appended to every tool result (string content only)."""
+    out = []
+    for i, m in enumerate(messages):
+        m = dict(m)
+        if m.get("role") == "tool" and isinstance(m.get("content"), str):
+            m["content"] = m["content"] + "\n" + reminder_line(tool_calls_left(messages, max_turns, forced_final, i))
+        out.append(m)
+    return out
 
 
 def assistant_to_dict(msg: Any) -> dict:
@@ -127,16 +154,21 @@ def format_table(summary: dict) -> str:
 # --------------------------------------------------------------------------------------------------------------
 async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, loop) -> tuple[dict, list[dict]]:
     sampling = {"temperature": args.temperature, "top_p": args.top_p, "max_tokens": args.max_tokens}
-    state = {"tokens": 0, "last": []}
+    state = {"tokens": 0, "last": [], "finish": []}
+    system_prompt = prompts.PROMPT_VARIANTS[getattr(args, "prompt_variant", "default")]
+    reminder = getattr(args, "turn_reminder", False)
+    force_final = getattr(args, "final_answer_on_limit", False)
 
     async def call_model(messages, tools):
         last_exc = None
         for attempt in range(args.retries + 1):
             try:
+                kw = {"tools": tools} if tools else {}
                 resp = await client.chat.completions.create(
-                    model=args.model, messages=messages, tools=tools, seed=seed * 100_003 + idx,
-                    timeout=args.request_timeout, **sampling)
+                    model=args.model, messages=messages, seed=seed * 100_003 + idx,
+                    timeout=args.request_timeout, **kw, **sampling)
                 state["tokens"] += getattr(resp.usage, "completion_tokens", 0) or 0
+                state["finish"].append(getattr(resp.choices[0], "finish_reason", None))
                 return assistant_to_dict(resp.choices[0].message)
             except Exception as exc:  # noqa: BLE001
                 text = str(exc).lower()
@@ -149,14 +181,26 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         raise last_exc  # type: ignore[misc]
 
     def policy(messages, tools):  # runs in a worker thread; bridges to the async client
+        if reminder:
+            messages = add_turn_reminders(messages, args.max_turns, force_final)
         state["last"] = messages
         return asyncio.run_coroutine_threadsafe(call_model(messages, tools), loop).result()
 
-    failure, err = None, None
+    failure, err, forced = None, None, False
     try:
         res = await loop.run_in_executor(pool, lambda: run_episode(
-            policy, item, sandbox, args.data_root, system_prompt=prompts.SYSTEM_PROMPT, max_turns=args.max_turns))
+            policy, item, sandbox, args.data_root, system_prompt=system_prompt, max_turns=args.max_turns))
         messages, objective, completed, stats = res.messages, res.objective, res.completed, res.stats
+        if force_final and not completed:
+            messages = list(messages) + [{"role": "user", "content": prompts.FORCE_FINAL_MESSAGE}]
+            sent = add_turn_reminders(messages, args.max_turns, True) if reminder else messages
+            reply = await call_model(sent, None)
+            messages.append({"role": "assistant", "content": reply.get("content") or ""})
+            forced = True
+            completed = True
+            final = messages[-1]["content"]
+            objective = grade_final(final, item.get("answer"))
+            stats = {**episode_stats(messages), "format_ok": bool(format_ok(final))}
     except ContextOverflow as exc:
         messages, objective, completed, err = state["last"], 0.0, False, f"context_overflow: {exc}"[:300]
         stats = {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
@@ -172,8 +216,16 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         "completed": bool(completed), "format_ok": bool(stats.get("format_ok")),
         "n_tool_calls": stats.get("n_tool_calls", 0), "n_errors": stats.get("n_errors", 0),
         "completion_tokens": state["tokens"], "failure": failure, "error": err,
+        "forced_final": forced,
     }
-    traj = {**rec, "gold": item.get("answer"), "messages": messages}
+    if reminder:
+        messages = add_turn_reminders(messages, args.max_turns, force_final)
+    messages = [dict(m) for m in messages]
+    fin = iter(state["finish"])
+    for m in messages:  # one finish_reason per completion, in order ("length" = cut off at max_tokens)
+        if m.get("role") == "assistant":
+            m["finish_reason"] = next(fin, None)
+    traj = {**rec, "forced_final": forced, "gold": item.get("answer"), "messages": messages}
     return rec, [traj]
 
 
@@ -256,6 +308,10 @@ def main(argv=None) -> dict:
     ap.add_argument("--out", required=True, help="output dir (outside the repo)")
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--max_turns", type=int, default=8)
+    ap.add_argument("--prompt_variant", choices=sorted(prompts.PROMPT_VARIANTS), default="default")
+    ap.add_argument("--turn_reminder", action="store_true", help="append '[tool calls left: N]' to every tool result")
+    ap.add_argument("--final_answer_on_limit", action="store_true",
+                    help="if the tool-call limit is hit without an answer, ask once more with tools disabled")
     ap.add_argument("--sandbox", default="auto")
     ap.add_argument("--temperature", type=float, default=DEFAULT_SAMPLING["temperature"])
     ap.add_argument("--top_p", type=float, default=DEFAULT_SAMPLING["top_p"])
@@ -294,8 +350,9 @@ def main(argv=None) -> dict:
     status["ok"] = bool(records) and not status.get("server_dead") and api_rate <= args.max_api_fail_rate
     conditions = {"model": args.model, "split": args.split, "n": len(items), "seeds": args.seeds_list,
                   "max_turns": args.max_turns, "temperature": args.temperature, "top_p": args.top_p,
-                  "max_tokens": args.max_tokens, "sandbox_backend": backend, "concurrency": args.concurrency,
-                  "deadline_s": args.deadline_s, "system_prompt_sha": hashlib.sha256(prompts.SYSTEM_PROMPT.encode()).hexdigest()[:12]}
+                  "max_tokens": args.max_tokens, "prompt_variant": args.prompt_variant, "turn_reminder": args.turn_reminder,
+                  "final_answer_on_limit": args.final_answer_on_limit, "sandbox_backend": backend, "concurrency": args.concurrency,
+                  "deadline_s": args.deadline_s, "system_prompt_sha": hashlib.sha256(prompts.PROMPT_VARIANTS[args.prompt_variant].encode()).hexdigest()[:12]}
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     result = {"conditions": conditions, "summary": summary, "status": status}

@@ -16,7 +16,48 @@
 # <hf_model_id> with --enable-lora --lora-modules, then runs run_eval for the base (into $OUT/base) and for each adapter
 # (served name = its short name, into $OUT/<name>), sharing the one EVAL_DEADLINE_S budget. A failed run does not stop the
 # others. Writes $OUT/sweep_summary.json and prints a SWEEP_RESULT_JSON: line. Unset = the single-model behavior above.
+#
+# Variants (no-training settings): EVAL_VARIANTS="t8=;t16=--max_turns 16;t16e=--max_turns 16 --prompt_variant efficient --turn_reminder"
+# (name=extra run_eval flags, ';'-separated) runs every selected model x every variant on the same server and items, into
+# $OUT/<model>__<variant>, summarized under the same key (plus mean n_tool_calls / completion_tokens). Models = base (unless
+# SKIP_BASE=1) + each LORA_ADAPTERS name, optionally filtered by RUN_MODELS="base,A". One shared EVAL_DEADLINE_S budget.
 set -euo pipefail
+
+# parse_eval_variants "t8=;t16=--max_turns 16" -> prints "name<TAB>flags" lines; non-zero on a malformed or duplicate name
+parse_eval_variants() {
+  local spec="$1" entry name flags seen=" "
+  IFS=';' read -r -a _ventries <<<"$spec"
+  for entry in "${_ventries[@]}"; do
+    entry="${entry#"${entry%%[![:space:]]*}"}"; entry="${entry%"${entry##*[![:space:]]}"}"; [ -z "$entry" ] && continue
+    name="${entry%%=*}"; flags="${entry#*=}"
+    if [ "$name" = "$entry" ] || [[ ! "$name" =~ ^[A-Za-z0-9.-]+$ ]]; then
+      echo "bad EVAL_VARIANTS entry '$entry' (want name=flags, name of letters/digits/./-)" >&2; return 2
+    fi
+    case "$seen" in *" $name "*) echo "duplicate EVAL_VARIANTS name '$name'" >&2; return 2;; esac
+    seen="$seen$name "
+    flags="${flags#"${flags%%[![:space:]]*}"}"; flags="${flags%"${flags##*[![:space:]]}"}"
+    printf '%s\t%s\n' "$name" "$flags"
+  done
+}
+
+# select_models "A B" ["base,A"] [skip_base] -> prints the model names to run (base first); non-zero on an unknown RUN_MODELS name
+select_models() {
+  local adapters="$1" filter="${2:-}" skip_base="${3:-}" all=() m f ok out=()
+  [ "$skip_base" = 1 ] || all+=(base)
+  for m in $adapters; do all+=("$m"); done
+  if [ -n "$filter" ]; then
+    IFS=',' read -r -a _want <<<"$filter"
+    for f in "${_want[@]}"; do
+      f="${f#"${f%%[![:space:]]*}"}"; f="${f%"${f##*[![:space:]]}"}"; [ -z "$f" ] && continue
+      ok=0; for m in "${all[@]}"; do [ "$m" = "$f" ] && ok=1; done
+      [ "$ok" = 1 ] || { echo "RUN_MODELS name '$f' is not among the available models (${all[*]:-none})" >&2; return 2; }
+    done
+    for m in "${all[@]}"; do for f in "${_want[@]}"; do [ "$m" = "$f" ] && { out+=("$m"); break; }; done; done
+    all=("${out[@]+"${out[@]}"}")
+  fi
+  [ ${#all[@]} -gt 0 ] || { echo "no models selected (SKIP_BASE/RUN_MODELS leave nothing to run)" >&2; return 2; }
+  printf '%s\n' "${all[@]}"
+}
 
 # parse_lora_adapters "a=org/x,b=org/y" -> prints "a org/x" lines; returns non-zero on a malformed or duplicate entry
 # (callers use it inside $(...) under set -e, so any error aborts eval.sh before vLLM starts)
@@ -52,6 +93,7 @@ for arg in sys.argv[2:]:
             s = r.get("summary", {})
             row.update(accuracy=s.get("accuracy_mean"), accuracy_std=s.get("accuracy_std"),
                        accuracy_excl_failures=s.get("accuracy_excl_failures"), n_episodes=s.get("n_episodes"),
+                       avg_tool_calls=s.get("avg_tool_calls"), avg_completion_tokens=s.get("avg_completion_tokens"),
                        partial=r.get("status", {}).get("partial"))
             if row["rc"] == 0 and r.get("status", {}).get("ok"):
                 row["status"] = "ok"
@@ -137,19 +179,36 @@ else
   echo "[eval.sh] vLLM healthy"
 fi
 
-if [ ${#LORA_NAMES[@]} -gt 0 ]; then
-  # sweep: base first, then each adapter; the remaining budget is split evenly over the runs still to go
-  RUNS=(base "${LORA_NAMES[@]}"); RCS=(); i=0
+if [ ${#LORA_NAMES[@]} -gt 0 ] || [ -n "${EVAL_VARIANTS:-}" ]; then
+  # sweep: models x variants; the remaining budget is split evenly over the runs still to go
+  VAR_NAMES=(""); VAR_FLAGS=("")
+  if [ -n "${EVAL_VARIANTS:-}" ]; then
+    VAR_PAIRS="$(parse_eval_variants "$EVAL_VARIANTS")"
+    [ -n "$VAR_PAIRS" ] || { echo "[eval.sh] EVAL_VARIANTS set but empty" >&2; exit 2; }
+    VAR_NAMES=(); VAR_FLAGS=()
+    while IFS=$'\t' read -r vname vflags; do VAR_NAMES+=("$vname"); VAR_FLAGS+=("$vflags"); done <<<"$VAR_PAIRS"
+  fi
+  MODEL_LIST="$(select_models "${LORA_NAMES[*]:-}" "${RUN_MODELS:-}" "${SKIP_BASE:-}")"
+  RUNS=(); RUN_VI=(); RUN_MODEL=()
+  while read -r m; do
+    for vi in "${!VAR_NAMES[@]}"; do
+      if [ -n "${VAR_NAMES[$vi]}" ]; then RUNS+=("${m}__${VAR_NAMES[$vi]}"); else RUNS+=("$m"); fi
+      RUN_VI+=("$vi"); RUN_MODEL+=("$m")
+    done
+  done <<<"$MODEL_LIST"
+  RCS=(); i=0
   for name in "${RUNS[@]}"; do
-    served="$name"; [ "$name" = base ] && served="$MODEL"
+    vi="${RUN_VI[$i]}"; model_name="${RUN_MODEL[$i]}"
+    served="$model_name"; [ "$model_name" = base ] && served="$MODEL"
+    read -r -a vextra <<<"${VAR_FLAGS[$vi]}"
     left=$(( ${EVAL_DEADLINE_S:-6600} - SECONDS )); todo=$(( ${#RUNS[@]} - i )); i=$((i + 1))
     if [ "$left" -lt 120 ]; then echo "[eval.sh] skip $name: only ${left}s left"; RCS+=("$name:skip"); continue; fi
     share=$(( left / todo ))
-    echo "[eval.sh] === run $i/${#RUNS[@]}: $name (served as $served, deadline ${share}s) ==="
+    echo "[eval.sh] === run $i/${#RUNS[@]}: $name (served as $served, deadline ${share}s${VAR_FLAGS[$vi]:+, flags ${VAR_FLAGS[$vi]}}) ==="
     rc=0
     "$PY" -m sensorbench.eval.run_eval --base_url "$BASE_URL" --model "$served" --data_root "$DATA" \
       --split "$SPLIT" ${N:+--n "$N"} --seeds "$SEEDS" --out "$OUT/$name" --deadline_s "$share" \
-      ${EXTRA[@]+"${EXTRA[@]}"} || rc=$?
+      ${EXTRA[@]+"${EXTRA[@]}"} ${vextra[@]+"${vextra[@]}"} || rc=$?
     RCS+=("$name:$rc")
     [ "$rc" -eq 0 ] || echo "[eval.sh] run $name failed (rc=$rc); continuing" >&2
   done

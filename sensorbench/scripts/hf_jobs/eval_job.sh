@@ -5,6 +5,7 @@
 # LoRA sweep (one vLLM server, base + adapters on the same items): LORA_ADAPTERS="nameA=org/repoA,nameB=org/repoB" TIMEOUT=90m
 #   ./eval_job.sh Qwen/Qwen3-4B-Instruct-2507 --n 100 --seeds 0   -> prints SWEEP_RESULT_JSON: (see eval.sh). Set EVAL_DEADLINE_S
 #   a few minutes under TIMEOUT so results are written before the job is killed.
+# Variants: EVAL_VARIANTS="t8=;t16=--max_turns 16" (models x settings, see eval.sh), plus optional SKIP_BASE=1, RUN_MODELS="base,A".
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 [ -n "${HF_TOKEN:-}" ] || { echo "HF_TOKEN missing (expected in halo-private/.env)" >&2; exit 1; }
@@ -15,6 +16,7 @@ case "$FLAVOR" in rtx-pro-6000|l40sx1) ;; *) echo "eval_job.sh: FLAVOR must be r
 echo "MAX COST: ${TIMEOUT} x \$$(flavor_rate "$FLAVOR")/h (${FLAVOR})"
 JOB_ENV=(-e CODE_REPO="$CODE_REPO"); NAME=sb-eval
 [ -n "${LORA_ADAPTERS:-}" ] && { JOB_ENV+=(-e LORA_ADAPTERS="$LORA_ADAPTERS"); NAME=sb-eval-sweep; echo "LoRA sweep: $LORA_ADAPTERS"; }
+for v in EVAL_VARIANTS SKIP_BASE RUN_MODELS; do if [ -n "${!v:-}" ]; then JOB_ENV+=(-e "$v=${!v}"); fi; done
 [ -n "${EVAL_DEADLINE_S:-}" ] && JOB_ENV+=(-e EVAL_DEADLINE_S="$EVAL_DEADLINE_S")
 hf jobs run --detach --name "$NAME" --flavor "$FLAVOR" --timeout "$TIMEOUT" \
   --secrets HF_TOKEN "${JOB_ENV[@]}" "$VLLM_IMAGE" -- bash -c '
@@ -33,7 +35,7 @@ fi
 EVAL_PY=/work/evalenv/bin/python
 "$EVAL_PY" -m compileall -q /work/evalenv/lib >/dev/null 2>&1 || true  # precompiled pandas/numpy: the jail runs with PYTHONDONTWRITEBYTECODE
 # keep the run even on failure: print 3 trajectories and upload /tmp/sb_eval_out to the PRIVATE dataset repo (see upload_run.py)
-trap "[ -f /work/sb/sensorbench/scripts/hf_jobs/upload_run.py ] && \"$EVAL_PY\" /work/sb/sensorbench/scripts/hf_jobs/upload_run.py /tmp/sb_eval_out \"\$1\" || true" EXIT
+trap "[ -f /work/sb/sensorbench/scripts/hf_jobs/upload_run.py ] && \"$EVAL_PY\" /work/sb/sensorbench/scripts/hf_jobs/upload_run.py /tmp/sb_eval_out \"\$1\" \"\${@:2}\" || true" EXIT
 "$VLLM_PY" -c "import vllm; print(\"vllm\", vllm.__version__, \"(image python, untouched)\")"
 "$EVAL_PY" -c "import numpy, pandas, openai, huggingface_hub; print(\"evalenv: numpy\", numpy.__version__, \"pandas\", pandas.__version__, \"openai\", openai.__version__, \"huggingface_hub\", huggingface_hub.__version__)"
 "$EVAL_PY" -c "import os; from huggingface_hub import snapshot_download as d; d(repo_id=os.environ[\"CODE_REPO\"], repo_type=\"dataset\", local_dir=\"/work/sb\")"

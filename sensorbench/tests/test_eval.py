@@ -150,3 +150,69 @@ def test_deadline_writes_partial(tmp_path, monkeypatch):
     monkeypatch.setattr(openai, "AsyncOpenAI", lambda **_k: client)
     records, _ = asyncio.run(re_.run_all(_args(tmp_path, seeds_list=[0, 1], deadline_s=-1), items, SubprocessBackend()))
     assert records == [] and re_.run_all.status["deadline_hit"] and re_.run_all.status["partial"]
+
+
+# ---- no-training eval variants -------------------------------------------------------------------------------
+def test_default_prompt_unchanged_and_efficient_extends_it():
+    from sensorbench import prompts
+    assert prompts.PROMPT_VARIANTS["default"] is prompts.SYSTEM_PROMPT
+    assert prompts.SYSTEM_PROMPT.startswith("You are a careful time-series data analyst.")
+    assert prompts.SYSTEM_PROMPT.endswith("Write the FINAL_ANSWER line only once.")
+    assert prompts.SYSTEM_PROMPT_EFFICIENT.startswith(prompts.SYSTEM_PROMPT)
+    assert prompts.EFFICIENCY_PARAGRAPH in prompts.SYSTEM_PROMPT_EFFICIENT
+
+
+def test_reminder_text_and_counts():
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "q"}]
+    for _ in range(3):
+        msgs += [{"role": "assistant", "content": ""}, {"role": "tool", "content": "out"}]
+    # max_turns=4, no forced final: 3 tool turns used -> 0 left (next reply is the answer)
+    got = [m["content"] for m in re_.add_turn_reminders(msgs, 4) if m["role"] == "tool"]
+    assert got[0] == "out\n[tool calls left: 2]"
+    assert got[1] == "out\n[tool calls left: 1] This is the last tool call. Answer after it."
+    assert got[2].startswith("out\n[tool calls left: 0]")
+    assert msgs[3]["content"] == "out"  # input untouched
+    # with a forced final reply the budget is one larger
+    got = [m["content"] for m in re_.add_turn_reminders(msgs, 4, True) if m["role"] == "tool"]
+    assert got[0] == "out\n[tool calls left: 3]" and "last tool call" in got[2]
+
+
+def test_forced_final_answer(tmp_path, monkeypatch):
+    import asyncio
+    openai = pytest.importorskip("openai")
+    items = _stage([json.loads(l) for l in (FIX / "items.jsonl").read_text().splitlines()], tmp_path)[:1]
+    q = items[0]["prompt"]
+    script = {q: [_resp(calls=[CODE]), _resp(calls=[CODE]), _resp('FINAL_ANSWER: {"value": 3, "unit": null}')]}
+    client = FakeClient(script)
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **_k: client)
+    for flag, expect in ((True, 1.0), (False, 0.0)):
+        client.requests.clear()
+        args = _args(tmp_path, seeds_list=[0], max_turns=2, final_answer_on_limit=flag, turn_reminder=True,
+                     prompt_variant="efficient")
+        records, trajs = asyncio.run(re_.run_all(args, items, SubprocessBackend()))
+        r, t = records[0], trajs[0]
+        assert r["objective"] == expect and r["forced_final"] is flag
+        assert client.requests[0]["messages"][0]["content"].endswith(re_.prompts.EFFICIENCY_PARAGRAPH)
+        if flag:
+            assert len(client.requests) == 3
+            last = client.requests[-1]
+            assert "tools" not in last and last["messages"][-1] == {"role": "user", "content": re_.prompts.FORCE_FINAL_MESSAGE}
+            assert t["messages"][-1]["role"] == "assistant" and t["forced_final"] is True
+            assert r["format_ok"] and r["n_tool_calls"] == 2
+        else:
+            assert len(client.requests) == 2 and r["completed"] is False
+        # reminder reached the model and the trajectory; max_turns=2 -> second call has "last tool call" (forced: 1 left)
+        tool_msgs = [m["content"] for m in t["messages"] if m["role"] == "tool"]
+        assert "[tool calls left:" in tool_msgs[0]
+
+
+def test_finish_reason_recorded(tmp_path, monkeypatch):
+    import asyncio
+    openai = pytest.importorskip("openai")
+    items = _stage([json.loads(l) for l in (FIX / "items.jsonl").read_text().splitlines()], tmp_path)[:1]
+    resp = _resp('FINAL_ANSWER: {"value": 3, "unit": null}')
+    resp.choices[0].finish_reason = "length"
+    client = FakeClient({items[0]["prompt"]: [resp]})
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **_k: client)
+    _, trajs = asyncio.run(re_.run_all(_args(tmp_path, seeds_list=[0]), items, SubprocessBackend()))
+    assert trajs[0]["messages"][-1]["finish_reason"] == "length" and trajs[0]["forced_final"] is False

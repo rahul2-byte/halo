@@ -25,3 +25,18 @@ Answer format rules:
 - Lists: a JSON list of strings.
 - Use "unit": null when the question names no unit.
 Write the FINAL_ANSWER line only once."""
+
+
+# Optional extra guidance for no-training eval experiments (run_eval --prompt_variant efficient). Never used by training.
+EFFICIENCY_PARAGRAPH = (
+    "Work efficiently, because tool calls are limited. Plan before you write code. In your FIRST call, inspect all "
+    "relevant columns, dtypes, time zones and sentinel values together. Do several steps per call instead of one step "
+    "per call. When a value is computed, verify it once and then give the answer. Do not repeat inspections you "
+    "have already done."
+)
+
+SYSTEM_PROMPT_EFFICIENT = SYSTEM_PROMPT + "\n\n" + EFFICIENCY_PARAGRAPH
+
+PROMPT_VARIANTS = {"default": SYSTEM_PROMPT, "efficient": SYSTEM_PROMPT_EFFICIENT}
+
+FORCE_FINAL_MESSAGE = "Tool budget used up. Reply now with your FINAL_ANSWER line only."
