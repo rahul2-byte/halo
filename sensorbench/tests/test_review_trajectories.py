@@ -34,7 +34,7 @@ EP = dict(model="C", id="x-1", template="t.a", tier="easy", text="id: x-1\n")
 
 
 def _budget(req=10, usd=1.0):
-    return rt.Budget(req, usd, (0.3, 1.2))
+    return rt.Budget(req, usd, "nebius", "deepseek-ai/DeepSeek-V4.1-Flash-1017")
 
 
 def test_validate_rejects_bad_values():
@@ -91,7 +91,7 @@ def test_run_end_to_end_with_compare(tmp_path, monkeypatch):
                    "C,e1,t.a,easy,P3,,1,prompt,x\nC,e2,t.a,easy,P5,,1,prompt,x\n")
     args = rt.argparse.Namespace(inputs=[str(tj)], provider="nebius", model=None, out=str(tmp_path / "out"), all=False, limit=0,
                                  max_requests=10, max_usd=1.0, concurrency=1, pace=0, max_tokens=300, max_chars=5000,
-                                 request_timeout=5, price_in=None, price_out=None, compare=str(ref), dry_run=False)
+                                 request_timeout=5, compare=str(ref), dry_run=False)
     rows = rt.run(args, client=Fake([GOOD]))
     assert [r["id"] for r in rows] == ["e1", "e2"]  # correct episode e0 skipped
     with open(tmp_path / "out" / "labels.csv") as f:
@@ -105,7 +105,7 @@ def test_dry_run_makes_no_call(tmp_path, capsys):
     tj.write_text(json.dumps(_traj(1, 0.0)))
     args = rt.argparse.Namespace(inputs=[str(tj)], provider="mistral", model=None, out=str(tmp_path), all=False, limit=0,
                                  max_requests=5, max_usd=0.1, concurrency=1, pace=0, max_tokens=300, max_chars=5000,
-                                 request_timeout=5, price_in=None, price_out=None, compare=None, dry_run=True)
+                                 request_timeout=5, compare=None, dry_run=True)
     assert rt.run(args, client=Fake([AssertionError("called")])) == []
     assert "ESTIMATE" in capsys.readouterr().out
 
@@ -127,3 +127,15 @@ def test_fix_aliases_and_failure_has_raw():
     assert rt.norm_fix("more training data for this type") == "more_training_data_for_this_type"
     lab = rt.label_episode(Fake(["thinking forever, no json"]), "nebius", EP, _budget(), _args())
     assert lab["error"].startswith("bad json") and lab["raw"].startswith("thinking")
+
+
+def test_provider_model_prefix_prices_openrouter(tmp_path):
+    tj = tmp_path / "trajectories.jsonl"
+    tj.write_text(json.dumps(_traj(1, 0.0)))
+    args = rt.argparse.Namespace(inputs=[str(tj)], provider="nebius", model="openrouter:openai/gpt-6.2-sol", out=str(tmp_path / "o"),
+                                 all=False, limit=0, max_requests=5, max_usd=1.0, concurrency=1, pace=0, max_tokens=300,
+                                 max_chars=5000, request_timeout=5, compare=None, dry_run=False)
+    fake = Fake([GOOD])
+    assert len(rt.run(args, client=fake)) == 1
+    # 1000 in x $2 + 100 out x $10 per 1M
+    assert rt.cost_usd("openrouter", "openai/gpt-6.2-sol", 1000, 100) == pytest.approx(0.003)

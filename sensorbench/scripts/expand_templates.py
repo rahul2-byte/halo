@@ -31,6 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from sensorbench.scripts.llm_models import PROVIDERS, cached_tokens, cost_usd, parse_model  # noqa: E402
 WHITE = ROOT.parent
 WORK = WHITE / "runs" / "template_expansion"
 CAND = WORK / "candidates"
@@ -38,13 +39,10 @@ REJ = WORK / "rejected"
 for d in (WORK, CAND, REJ):
     d.mkdir(parents=True, exist_ok=True)
 
-MISTRAL_URL = "https://api.mistral.ai/v1"
-NEBIUS_URL = "https://api.tokenfactory.nebius.com/v1/"
 DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-# conservative USD per 1M tokens (in, out); real Mistral prices are lower, so the tracked spend is an upper bound
-PRICE = {"mistral-large-latest": (2.0, 6.0), "codestral-latest": (0.3, 0.9), "mistral-small-latest": (0.2, 0.6),
-         DEEPSEEK: (0.30, 1.20)}
-CAP = {"mistral": 4.5, "nebius": 4.5}
+MISTRAL_LARGE, CODESTRAL, MISTRAL_SMALL = "mistral-large-latest", "codestral-latest", "mistral-small-latest"
+CAP = {"mistral": 4.5, "nebius": 4.5, "openrouter": 3.0}
+MODEL_OVERRIDE: dict = {}  # stage -> "provider:model" from the CLI; empty means the built-in defaults
 
 FAMILIES = {
     "quality": "Data-quality diagnostics: duplicate timestamps/rows, gaps and longest outages, stuck (flat-lined) sensors, "
@@ -90,21 +88,20 @@ def load_env():
 
 def logged_spend() -> dict:
     """USD recomputed from every call ever logged in calls.jsonl (survives a lost or reset spend.json)."""
-    out = {"mistral": 0.0, "nebius": 0.0}
+    out = {p: 0.0 for p in PROVIDERS}
     f = WORK / "calls.jsonl"
     if f.exists():
         for line in f.read_text().splitlines():
             if not line.strip():
                 continue
             c = json.loads(line)
-            pi, po = PRICE.get(c["model"], (0.0, 0.0))
-            out[c["provider"]] = out.get(c["provider"], 0.0) + (c["in"] * pi + c["out"] * po) / 1e6
+            out[c["provider"]] = out.get(c["provider"], 0.0) + cost_usd(c["provider"], c["model"], c["in"], c["out"], c.get("cached", 0))
     return out
 
 
 def spend_state() -> dict:
     f = WORK / "spend.json"
-    base = {"mistral": {"calls": 0, "in": 0, "out": 0, "usd": 0.0}, "nebius": {"calls": 0, "in": 0, "out": 0, "usd": 0.0}}
+    base = {p: {"calls": 0, "in": 0, "out": 0, "usd": 0.0} for p in PROVIDERS}
     if f.exists():
         base.update(json.loads(f.read_text()))
     for prov, usd in logged_spend().items():
@@ -112,18 +109,17 @@ def spend_state() -> dict:
     return base
 
 
-def add_spend(provider: str, model: str, tin: int, tout: int, tag: str = ""):
-    pi, po = PRICE[model]
+def add_spend(provider: str, model: str, tin: int, tout: int, tag: str = "", cached: int = 0):
     with _lock:
         s = spend_state()
         s[provider]["calls"] += 1
         s[provider]["in"] += tin
         s[provider]["out"] += tout
-        s[provider]["usd"] = round(s[provider]["usd"] + (tin * pi + tout * po) / 1e6, 5)
+        s[provider]["usd"] = round(s[provider]["usd"] + cost_usd(provider, model, tin, tout, cached), 5)
         (WORK / "spend.json").write_text(json.dumps(s, indent=1))
         with open(WORK / "calls.jsonl", "a") as f:
             f.write(json.dumps({"t": int(time.time()), "provider": provider, "model": model, "in": tin, "out": tout,
-                                "tag": tag}) + "\n")
+                                "cached": cached, "tag": tag}) + "\n")
 
 
 def over_cap(provider: str) -> bool:
@@ -133,21 +129,29 @@ def over_cap(provider: str) -> bool:
 _clients: dict = {}
 
 
+def pick_model(default: str, stage: str | None = None) -> tuple[str, str]:
+    """(provider, model) for a stage: the CLI override for `stage` if set, else `default` (bare or provider:model)."""
+    return parse_model(MODEL_OVERRIDE.get(stage) or default)
+
+
+def model_for(stage: str, default: str) -> str:
+    return MODEL_OVERRIDE.get(stage) or default
+
+
 def chat(model: str, messages: list, *, json_mode=False, max_tokens=6000, temperature=0.3, tag="") -> str:
     from openai import OpenAI
-    provider = "nebius" if model == DEEPSEEK else "mistral"
+    provider, model = pick_model(model)
     if over_cap(provider):
         raise CapReached(provider)
     if provider not in _clients:
         load_env()
-        key = os.environ["NEBIUS_API_KEY" if provider == "nebius" else "MISTRAL_API_KEY"]
-        _clients[provider] = OpenAI(base_url=NEBIUS_URL if provider == "nebius" else MISTRAL_URL, api_key=key,
+        _clients[provider] = OpenAI(base_url=PROVIDERS[provider]["url"], api_key=os.environ[PROVIDERS[provider]["key"]],
                                     max_retries=0)
     kw = dict(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens, timeout=240)
-    if model == "mistral-large-latest":  # reasoning model: keep thinking short, leave headroom for it
+    if provider == "mistral" and model == MISTRAL_LARGE:  # reasoning model: keep thinking short, leave headroom for it
         kw["extra_body"] = {"reasoning_effort": "low"}
         kw["max_tokens"] = max_tokens + 3000
-    elif model == "mistral-small-latest":
+    elif provider == "mistral" and model == MISTRAL_SMALL:
         kw["extra_body"] = {"reasoning_effort": "none"}
     if json_mode:
         kw["response_format"] = {"type": "json_object"}
@@ -156,7 +160,7 @@ def chat(model: str, messages: list, *, json_mode=False, max_tokens=6000, temper
         try:
             r = _clients[provider].chat.completions.create(**kw)
             u = r.usage
-            add_spend(provider, model, u.prompt_tokens or 0, u.completion_tokens or 0, tag)
+            add_spend(provider, model, u.prompt_tokens or 0, u.completion_tokens or 0, tag, cached_tokens(u))
             txt = r.choices[0].message.content or ""
             if isinstance(txt, list):  # Mistral may return content chunks
                 txt = "".join(c.get("text", "") for c in txt if isinstance(c, dict) and c.get("type") == "text")
@@ -218,19 +222,26 @@ def more_families_prompt(k: int, existing: list) -> str:
             f"sampler randomises]}}]}}")
 
 
-def parse_new_specs(obj, existing_ids: set, proposer: str) -> dict:
-    """Validated new specs keyed `family.tier.name`; invalid or duplicate-id entries are dropped."""
+def parse_new_specs(obj, existing_ids: set, proposer: str, rejected: list | None = None) -> dict:
+    """Validated new specs keyed `family.tier.name`; invalid or duplicate-id entries are dropped (reason appended to `rejected`)."""
     out = {}
     snake = re.compile(r"^[a-z][a-z0-9_]*$")
-    for s in (obj or {}).get("specs", []):
+    rejected = rejected if rejected is not None else []
+    items = obj if isinstance(obj, list) else next((v for v in (obj or {}).values() if isinstance(v, list)), [])
+    for s in items:
         if not isinstance(s, dict):
+            rejected.append(f"not an object: {str(s)[:60]}")
             continue
         fam, name, tier = s.get("family"), s.get("name"), s.get("tier")
+        who = f"{fam}.{name}"
         if not (isinstance(fam, str) and isinstance(name, str) and snake.match(fam) and snake.match(name)):
+            rejected.append(f"{who}: family/name not snake_case")
             continue
-        if tier not in TIERS or fam in FAMILIES or f"{fam}.{name}" in existing_ids:
+        if tier not in TIERS or fam in FAMILIES or who in existing_ids:
+            rejected.append(f"{who}: " + ("bad tier" if tier not in TIERS else "family already exists" if fam in FAMILIES else "id exists"))
             continue
         if not s.get("concept") or s.get("answer_type") not in ("int", "float", "str", "timestamp", "list[str]"):
+            rejected.append(f"{who}: missing concept or bad answer_type {s.get('answer_type')!r}")
             continue
         existing_ids.add(f"{fam}.{name}")
         out[f"{fam}.{tier}.{name}"] = {**s, "proposer": proposer}
@@ -239,13 +250,21 @@ def parse_new_specs(obj, existing_ids: set, proposer: str) -> dict:
 
 def stage_more_families(a, out: dict):
     """Ask for a.more_families NEW question types and append them to `out` (existing specs untouched)."""
-    model = "mistral-large-latest"
+    model = model_for("spec", MISTRAL_LARGE)
     existing = existing_template_lines(out)
     ids = {line.split(":", 1)[0] for line in existing}
     txt = chat(model, [{"role": "system", "content": SPEC_SYS},
                        {"role": "user", "content": more_families_prompt(a.more_families, existing)}],
                json_mode=True, max_tokens=900 * a.more_families, temperature=0.9, tag="specs:more")
-    new = parse_new_specs(json_obj(txt), ids, model)
+    (WORK / "specs_more_raw.txt").write_text(txt)
+    rejected: list = []
+    try:
+        new = parse_new_specs(json_obj(txt), ids, model, rejected)
+    except json.JSONDecodeError as exc:
+        rejected.append(f"reply is not JSON: {exc}")
+        new = {}
+    for why in rejected:
+        print("rejected:", why)
     out.update({k: v for k, v in new.items() if k not in out})
     (WORK / "specs.json").write_text(json.dumps(out, indent=1))
     print(f"added {len(new)} new specs (asked {a.more_families}): {sorted(new)}")
@@ -258,7 +277,8 @@ def stage_specs(a):
         stage_more_families(a, out)
         return
     for fam, desc in FAMILIES.items():
-        for tier, model in (("easy", "mistral-large-latest"), ("medium", "mistral-large-latest"), ("hard", DEEPSEEK)):
+        for tier, model in (("easy", model_for("spec", MISTRAL_LARGE)), ("medium", model_for("spec", MISTRAL_LARGE)),
+                            ("hard", model_for("spec", DEEPSEEK))):
             key = f"{fam}.{tier}"
             if key in out:
                 continue
@@ -275,7 +295,7 @@ def stage_specs(a):
                     f"\"parameters\": [what the sampler randomises]}}")
             try:
                 txt = chat(model, [{"role": "system", "content": SPEC_SYS}, {"role": "user", "content": user}],
-                           json_mode=(model != DEEPSEEK), max_tokens=(6000 if model == DEEPSEEK else 1500), temperature=0.8, tag=f"spec:{key}")
+                           json_mode=(pick_model(model)[1] != DEEPSEEK), max_tokens=(6000 if pick_model(model)[1] == DEEPSEEK else 1500), temperature=0.8, tag=f"spec:{key}")
                 spec = json_obj(txt)
                 spec.update(family=fam, tier=tier, proposer=model)
                 out[key] = spec
@@ -345,7 +365,7 @@ def validate_schema_code(code: str):
 def stage_schemas(a):
     load_env()
     msg = [{"role": "system", "content": "You write precise, valid Python."}, {"role": "user", "content": schema_prompt()}]
-    code = code_block(chat("mistral-large-latest", msg, max_tokens=5000, temperature=0.4, tag="schemas"))
+    code = code_block(chat(model_for("schemas", MISTRAL_LARGE), msg, max_tokens=5000, temperature=0.4, tag="schemas"))
     sch, ur, problems = validate_schema_code(code)
     (WORK / "schemas_proposed.py").write_text(code)
     print("proposed", [s.id for s in sch], "problems:", problems)
@@ -429,7 +449,7 @@ def stage_code(a):
 
     def work(item):
         k, s = item
-        model = "mistral-large-latest" if s["tier"] == "hard" else "codestral-latest"
+        model = model_for("code", MISTRAL_LARGE if s["tier"] == "hard" else CODESTRAL)
         msgs = [{"role": "system", "content": "You are an expert Python/pandas engineer writing verifiable benchmark templates."},
                 {"role": "user", "content": f"{iface}\n\n=====\n{MODULE_RULES}\n\n{spec_text(s)}"}]
         try:
@@ -644,7 +664,8 @@ def solver_check(tasks, model=DEEPSEEK, conc=4, max_fail=2, req_cap=400) -> dict
     from sensorbench.scripts import teacher_traces as tt
     load_env()
     from openai import OpenAI
-    client = OpenAI(base_url=NEBIUS_URL, api_key=os.environ["NEBIUS_API_KEY"], max_retries=0)
+    provider, model = pick_model(model, "solver")
+    client = OpenAI(base_url=PROVIDERS[provider]["url"], api_key=os.environ[PROVIDERS[provider]["key"]], max_retries=0)
     root = Path(os.environ.get("EXPAND_SCRATCH", "/tmp/expand_verify"))
     args = ap.Namespace(model=model, retries=2, pace=0.1, temperature=0.3, top_p=0.95, max_tokens=4096, request_timeout=180, data_root=str(root), max_turns=8)
     budget = tt.Budget(req_cap)
@@ -672,8 +693,8 @@ def solver_check(tasks, model=DEEPSEEK, conc=4, max_fail=2, req_cap=400) -> dict
     try:
         pos = 0
         while pos < len(items):
-            if over_cap("nebius"):
-                details.append("nebius cap reached")
+            if over_cap(provider):
+                details.append(f"{provider} cap reached")
                 break
             wave = list(enumerate(items))[pos:pos + conc]
             pos += conc
@@ -694,7 +715,7 @@ def solver_check(tasks, model=DEEPSEEK, conc=4, max_fail=2, req_cap=400) -> dict
                 break
     finally:
         sandbox.close()
-        add_spend("nebius", model, toks[0], toks[1], "solver")
+        add_spend(provider, model, toks[0], toks[1], "solver")
     return {"ok": ok, "fail": fail, "n_run": ok + fail, "n": len(items), "details": details, "tokens": toks}
 
 
@@ -712,8 +733,8 @@ def stage_verify(a):
         tasks = res.pop("_tasks", None)
         v = {k: x for k, x in res.items()}
         if res["ok"] and not a.no_solver:
-            if over_cap("nebius"):
-                v["notes"].append("skipped solver: nebius cap")
+            if over_cap(pick_model(DEEPSEEK, "solver")[0]):
+                v["notes"].append("skipped solver: provider cap")
             else:
                 s = solver_check(tasks, conc=min(a.concurrency, 4), max_fail=max(0, a.n - a.min_agree), req_cap=a.req_cap)
                 v["solver"] = f"{s['ok']}/{s['n_run']}" + ("" if s["n_run"] == s["n"] else f" (stopped early, n={s['n']})")
@@ -758,7 +779,7 @@ def stage_repair(a):
                 {"role": "user", "content": f"{iface}\n\n=====\n{MODULE_RULES}\n\nHere is your previous module:\n```python\n{path.read_text()}\n```\n"
                                               f"It failed verification at stage '{v['stage']}': {fb}{extra}\nReturn the corrected full module."}]
         try:
-            code = code_block(chat("mistral-large-latest", msgs, max_tokens=7000, temperature=0.2, tag=f"repair:{key}"))
+            code = code_block(chat(model_for("repair", MISTRAL_LARGE), msgs, max_tokens=7000, temperature=0.2, tag=f"repair:{key}"))
         except CapReached:
             return
         with vlock:
@@ -869,7 +890,7 @@ def stage_paraphrase(a):
         good, rejected = [], []
         for attempt in range(2):
             try:
-                obj = json_obj(chat("mistral-small-latest", [{"role": "system", "content": PARA_SYS}, {"role": "user", "content": user}],
+                obj = json_obj(chat(model_for("paraphrase", MISTRAL_SMALL), [{"role": "system", "content": PARA_SYS}, {"role": "user", "content": user}],
                                     json_mode=True, max_tokens=2500, temperature=0.7, tag=f"para:{tid}"))
             except CapReached:
                 return tid, sk, [], ["cap"]
@@ -920,10 +941,19 @@ def main(argv=None):
     ap.add_argument("--max-skel", type=int, default=10)
     ap.add_argument("--cap-mistral", type=float, default=CAP["mistral"], help="USD cap incl. all previously logged spend")
     ap.add_argument("--cap-nebius", type=float, default=CAP["nebius"], help="USD cap incl. all previously logged spend")
+    ap.add_argument("--cap-openrouter", type=float, default=CAP["openrouter"], help="USD cap incl. all previously logged spend")
+    for stage in ("spec", "schemas", "code", "repair", "solver", "paraphrase"):
+        ap.add_argument(f"--{stage}-model", default=None, metavar="[PROVIDER:]MODEL",
+                        help=f"model for the {stage} stage, e.g. nebius:zai-org/GLM-5.4 or openrouter:openai/gpt-6.2-sol (default: built-in)")
     ap.add_argument("--more-families", type=int, default=0, metavar="K",
                     help="specs stage: propose K NEW families/types distinct from all existing ones, appended to specs.json")
     a = ap.parse_args(argv)
-    CAP["mistral"], CAP["nebius"] = a.cap_mistral, a.cap_nebius
+    CAP.update(mistral=a.cap_mistral, nebius=a.cap_nebius, openrouter=a.cap_openrouter)
+    MODEL_OVERRIDE.clear()
+    for stage in ("spec", "schemas", "code", "repair", "solver", "paraphrase"):
+        if getattr(a, f"{stage}_model"):
+            parse_model(getattr(a, f"{stage}_model"))  # fail before any call on a bad name
+            MODEL_OVERRIDE[stage] = getattr(a, f"{stage}_model")
     {"specs": stage_specs, "schemas": stage_schemas, "code": stage_code, "verify": stage_verify, "repair": stage_repair,
      "accept": stage_accept, "paraphrase": stage_paraphrase}[a.stage](a)
     print(json.dumps({k: round(v["usd"], 3) for k, v in spend_state().items()}))

@@ -60,3 +60,54 @@ def test_more_families_appends_with_fake_chat(work, monkeypatch):
     specs = json.loads((work / "specs.json").read_text())
     assert set(specs) == {"quality.easy", "vibration.medium.rms"}
     assert "quality.a: T" in seen["prompt"] and "resample.bucket_mean" in seen["prompt"]
+
+
+def test_parse_new_specs_accepts_alternate_shapes_and_logs_reasons():
+    ok = {"family": "vibration", "tier": "easy", "name": "rms_window", "concept": "c", "answer_type": "float"}
+    rej = []
+    assert list(et.parse_new_specs([ok], set(), "m", rej)) == ["vibration.easy.rms_window"]  # bare list
+    assert list(et.parse_new_specs({"question_types": [ok]}, set(), "m", rej)) == ["vibration.easy.rms_window"]  # other key
+    bad = [{**ok, "family": "Quality Flags"}, {**ok, "family": "quality", "name": "a"}, {**ok, "tier": "x", "name": "b"},
+           {**ok, "answer_type": "dict", "name": "c"}, "junk"]
+    assert et.parse_new_specs({"specs": bad}, set(), "m", rej) == {}
+    assert len(rej) == 5 and any("answer_type" in r for r in rej) and any("already exists" in r for r in rej)
+
+
+def test_more_families_saves_raw_and_survives_non_json(work, monkeypatch, capsys):
+    (work / "specs.json").write_text("{}")
+    monkeypatch.setattr(et, "chat", lambda *a, **k: "I cannot comply")
+    monkeypatch.setattr(et, "load_env", lambda: None)
+    et.stage_specs(type("A", (), {"more_families": 3})())
+    assert (work / "specs_more_raw.txt").read_text() == "I cannot comply"
+    assert "not JSON" in capsys.readouterr().out
+
+
+def test_model_flags_route_provider_and_price(work, monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def __init__(self, name):
+            self.chat = type("C", (), {"completions": type("D", (), {"create": staticmethod(lambda **kw: calls.append((name, kw)) or _resp())})})()
+
+    def _resp():
+        from types import SimpleNamespace as NS
+        return NS(choices=[NS(message=NS(content="ok"))], usage=NS(prompt_tokens=1_000_000, completion_tokens=100_000,
+                  prompt_tokens_details=NS(cached_tokens=500_000)))
+
+    monkeypatch.setitem(et._clients, "openrouter", FakeClient("openrouter"))
+    monkeypatch.setitem(et._clients, "nebius", FakeClient("nebius"))
+    monkeypatch.setattr(et, "load_env", lambda: None)
+    et.main.__globals__["MODEL_OVERRIDE"].update(spec="openrouter:openai/gpt-6.2-sol")
+    try:
+        et.chat(et.model_for("spec", et.MISTRAL_LARGE), [{"role": "user", "content": "x"}])
+        et.chat("zai-org/GLM-5.4", [{"role": "user", "content": "x"}])
+    finally:
+        et.MODEL_OVERRIDE.clear()
+    assert [c[0] for c in calls] == ["openrouter", "nebius"] and calls[0][1]["model"] == "openai/gpt-6.2-sol"
+    spend = et.spend_state()
+    assert spend["openrouter"]["usd"] == pytest.approx(0.5 * 2 + 0.5 * 2 + 0.1 * 10)  # unknown cached price = input price
+    assert spend["nebius"]["usd"] == pytest.approx(0.5 * 1.40 + 0.5 * 0.26 + 0.1 * 4.40)
+    et.CAP["openrouter"] = 0.0
+    with pytest.raises(et.CapReached):
+        et.chat("openrouter:openai/gpt-6.2-sol", [{"role": "user", "content": "x"}])
+    et.CAP["openrouter"] = 3.0

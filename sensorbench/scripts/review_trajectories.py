@@ -20,13 +20,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from sensorbench.scripts.llm_models import PROVIDERS, cached_tokens, cost_usd, parse_model  # noqa: E402
 
-NEBIUS_URL = "https://api.tokenfactory.nebius.com/v1/"
-MISTRAL_URL = "https://api.mistral.ai/v1"
-PROVIDERS = {
-    "nebius": dict(url=NEBIUS_URL, model="deepseek-ai/DeepSeek-V4.1-Flash-1017", key="NEBIUS_API_KEY", price=(0.30, 1.20)),
-    "mistral": dict(url=MISTRAL_URL, model="mistral-large-latest", key="MISTRAL_API_KEY", price=(2.0, 6.0)),
-}
+DEFAULT_MODELS = {"nebius": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "mistral": "mistral-large-latest",
+                  "openrouter": "openai/gpt-6.2-sol"}
 CSV_COLS = ["model", "id", "template", "tier", "primary", "secondary", "wasted_turns", "best_fix", "evidence"]
 CAUSES = {
     "P1": "stateless-assumption: code assumes variables/imports from an earlier call still exist (fresh process, NameError)",
@@ -198,8 +196,8 @@ class BudgetStop(Exception):
 
 
 class Budget:
-    def __init__(self, max_requests, max_usd, price):
-        self.max_requests, self.max_usd, self.price = max_requests, max_usd, price
+    def __init__(self, max_requests, max_usd, provider, model):
+        self.max_requests, self.max_usd, self.provider, self.model = max_requests, max_usd, provider, model
         self.requests, self.usd, self.tin, self.tout = 0, 0.0, 0, 0
         self.lock = threading.Lock()
 
@@ -211,11 +209,11 @@ class Budget:
                 raise BudgetStop(f"max-usd {self.max_usd} reached (spent ~{self.usd:.4f})")
             self.requests += 1
 
-    def record(self, tin, tout):
+    def record(self, tin, tout, cached=0):
         with self.lock:
             self.tin += tin
             self.tout += tout
-            self.usd += (tin * self.price[0] + tout * self.price[1]) / 1e6
+            self.usd += cost_usd(self.provider, self.model, tin, tout, cached)
 
 
 def norm_code(x) -> str:
@@ -286,14 +284,13 @@ def parse_json(txt: str):
 def label_episode(client, provider, ep, budget, args):
     """One labelled episode; at most two requests (one retry on bad JSON). Raises BudgetStop at a cap.
     On failure returns {"error": reason, "raw": first 300 chars of the last reply}."""
-    cfg = PROVIDERS[provider]
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": ep["text"][: args.max_chars]}]
     err, raw, tokens = "", "", args.max_tokens
     for attempt in range(2):
         budget.reserve()
         if args.pace:
             time.sleep(args.pace)
-        kw = dict(model=args.model or cfg["model"], messages=msgs, temperature=0.0, max_tokens=tokens,
+        kw = dict(model=budget.model, messages=msgs, temperature=0.0, max_tokens=tokens,
                   timeout=args.request_timeout, response_format={"type": "json_object"})
         if provider == "mistral":
             kw["extra_body"] = {"reasoning_effort": "low"}
@@ -306,7 +303,7 @@ def label_episode(client, provider, ep, budget, args):
             err = f"api error {exc!r}"[:200]
             continue
         u = r.usage
-        budget.record(getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0)
+        budget.record(getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0, cached_tokens(u))
         ch = r.choices[0]
         txt = ch.message.content or ""
         if isinstance(txt, list):
@@ -323,10 +320,10 @@ def label_episode(client, provider, ep, budget, args):
     return {"error": err, "raw": raw}
 
 
-def estimate(eps, budget_price, args):
+def estimate(eps, provider, model, args):
     tin = sum((len(ep["text"][: args.max_chars]) + len(SYSTEM)) / 3.5 for ep in eps)
     tout = 250 * len(eps)
-    usd = (tin * budget_price[0] + tout * budget_price[1]) / 1e6
+    usd = cost_usd(provider, model, int(tin), tout)
     return dict(episodes=len(eps), est_requests=len(eps), est_in_tokens=int(tin), est_out_tokens=int(tout),
                 est_usd=round(usd, 4), max_requests=args.max_requests, max_usd=args.max_usd)
 
@@ -379,12 +376,12 @@ def load_env(path):
 
 
 def run(args, client=None) -> list:
-    cfg = PROVIDERS[args.provider]
-    price = (args.price_in, args.price_out) if args.price_in is not None and args.price_out is not None else cfg["price"]
+    provider, model = parse_model(args.model, args.provider) if args.model else (args.provider, DEFAULT_MODELS[args.provider])
+    cfg = PROVIDERS[provider]
     eps = load_episodes(args.inputs, include_all=args.all)
     if args.limit:
         eps = eps[: args.limit]
-    est = estimate(eps, price, args)
+    est = estimate(eps, provider, model, args)
     print(f"[review] ESTIMATE: {json.dumps(est)}", flush=True)
     if args.dry_run:
         if eps:
@@ -399,7 +396,7 @@ def run(args, client=None) -> list:
         if not key:
             sys.exit(f"{cfg['key']} missing")
         client = OpenAI(base_url=cfg["url"], api_key=key, max_retries=0)
-    budget = Budget(args.max_requests, args.max_usd, price)
+    budget = Budget(args.max_requests, args.max_usd, provider, model)
     rows, errors, stop = [], [], []
     Path(args.out).mkdir(parents=True, exist_ok=True)
     failures_path = Path(args.out) / "failures.jsonl"
@@ -409,7 +406,7 @@ def run(args, client=None) -> list:
         if stop:
             return None
         try:
-            lab = label_episode(client, args.provider, ep, budget, args)
+            lab = label_episode(client, provider, ep, budget, args)
         except BudgetStop as exc:
             stop.append(str(exc))
             return None
@@ -440,7 +437,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("inputs", nargs="+", help="trajectories.jsonl files, dump .txt files or directories of them")
     ap.add_argument("--provider", choices=list(PROVIDERS), default="nebius")
-    ap.add_argument("--model", default=None)
+    ap.add_argument("--model", default=None, metavar="[PROVIDER:]MODEL", help="e.g. openrouter:openai/gpt-6.2-sol")
     ap.add_argument("--out", default=str(ROOT.parent / "runs" / "review_trajectories"))
     ap.add_argument("--all", action="store_true", help="include correct episodes too")
     ap.add_argument("--limit", type=int, default=0)
@@ -451,8 +448,6 @@ def main(argv=None):
     ap.add_argument("--max-tokens", type=int, default=3000)
     ap.add_argument("--max-chars", type=int, default=24000)
     ap.add_argument("--request-timeout", type=float, default=120)
-    ap.add_argument("--price-in", type=float, default=None)
-    ap.add_argument("--price-out", type=float, default=None)
     ap.add_argument("--compare", default=None, help="labels CSV to measure primary-cause agreement against")
     ap.add_argument("--dry-run", action="store_true")
     run(ap.parse_args(argv))
