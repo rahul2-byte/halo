@@ -46,3 +46,19 @@ def test_write_set_and_eval_untar(tmp_path):
                        capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "PY": sys.executable})
     assert r.returncode == 0, r.stderr
     assert json.loads((dest / "train.jsonl").read_text())["id"] == "x1" and (dest / "files/train/x1/f.csv").exists()
+
+
+def test_package_items_tar_any_split(tmp_path):
+    from sensorbench.scripts import package_items as pk
+    src = tmp_path / "src"; (src / "files/heldout_real/x1").mkdir(parents=True)
+    (src / "files/heldout_real/x1/f.csv").write_text("a\n1\n")
+    (src / "heldout_real.jsonl").write_text(json.dumps({"id": "x1", "files": {"f": "heldout_real/x1/f.csv"}}) + "\n")
+    t = tmp_path / "t.tar"
+    assert pk.pack(src, "heldout_real", t) == ["x1"]
+    dest = tmp_path / "dest"; dest.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "PY": sys.executable}
+    ok = subprocess.run(["bash", "-c", f'. "{EVAL_SH}"\nfetch_items_tar "{t}" "{dest}" heldout_real'], capture_output=True, text=True, env=env)
+    assert ok.returncode == 0, ok.stderr
+    assert (dest / "heldout_real.jsonl").exists()
+    bad = subprocess.run(["bash", "-c", f'. "{EVAL_SH}"\nfetch_items_tar "{t}" "{dest}" train'], capture_output=True, text=True, env=env)
+    assert bad.returncode != 0

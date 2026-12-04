@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import random
 import sys
 from collections import Counter
 from pathlib import Path
@@ -98,8 +99,31 @@ def eval_ids(paths: list[Path]) -> set[str]:
     return ids
 
 
+def decode_tools(row: dict) -> dict:
+    """`tools` as a list (None stays None); rows store it as a JSON string, so decode for validation."""
+    if isinstance(row.get("tools"), str):
+        row = {**row, "tools": json.loads(row["tools"])}
+    return row
+
+
+def encode_tools(row: dict) -> dict:
+    """Output form of every row: `tools` is a JSON string or null (Arrow would type a list column per schema)."""
+    t = row.get("tools")
+    return {**row, "tools": t if t is None or isinstance(t, str) else json.dumps(t)}
+
+
 def read_jsonl(p: Path) -> list[dict]:
-    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+    return [decode_tools(json.loads(l)) for l in p.read_text().splitlines() if l.strip()]
+
+
+def pick_replay(replay: list[dict], n_main: int, frac: float, seed: int = 0) -> list[dict]:
+    """Deterministic replay sample so replay is `frac` of the final set: k = n_main * frac / (1 - frac), capped by supply."""
+    if not 0 <= frac < 1:
+        raise SystemExit(f"--replay-frac must be in [0, 1), got {frac}")
+    k = round(n_main * frac / (1 - frac)) if frac else 0
+    pool = sorted(dedup(replay), key=lambda r: r["id"])
+    random.Random(seed).shuffle(pool)
+    return pool[:k]
 
 
 def screen(rows: list[dict], banned: set[str], excl: set[str], stats: Counter, src: str) -> list[dict]:
@@ -124,21 +148,29 @@ def dedup(rows: list[dict]) -> list[dict]:
     return out
 
 
-def write(out: Path, name: str, parts: list[tuple[str, list[dict]]], notes: dict) -> dict:
+def write(out: Path, name: str, parts: list[tuple[str, list[dict]]], notes: dict, replay: list[dict] | None = None,
+          replay_frac: float = 0.0) -> dict:
+    if replay and replay_frac:
+        n_main = sum(len(rs) for _, rs in parts)
+        picked = pick_replay(replay, n_main, replay_frac)
+        parts = parts + [("replay", picked)]
+        notes = {**notes, "replay_frac_requested": replay_frac, "replay_shortfall": round(n_main * replay_frac / (1 - replay_frac)) - len(picked)}
     rows = [r for _, rs in parts for r in rs]
-    (out / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (out / f"{name}.jsonl").write_text("".join(json.dumps(encode_tools(r)) + "\n" for r in rows))
     man = {"name": name, "rows": len(rows), "by_source": {s: len(rs) for s, rs in parts},
-           "by_template": dict(sorted(Counter(r["template"] for r in rows).items())),
-           "by_template_source": {s: dict(sorted(Counter(r["template"] for r in rs).items())) for s, rs in parts},
+           "by_template": dict(sorted(Counter(r.get("template", "replay") for r in rows).items())),
+           "by_template_source": {s: dict(sorted(Counter(r.get("template", "replay") for r in rs).items())) for s, rs in parts},
            **notes}
     (out / f"{name}_manifest.json").write_text(json.dumps(man, indent=1))
     return man
 
 
 def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclude: list[Path] | None = None,
-        max_turns: int = MAX_TURNS, variant: str = "efficient", sci_libs: bool = False) -> dict:
+        max_turns: int = MAX_TURNS, variant: str = "efficient", sci_libs: bool = False,
+        replay: Path | None = None, replay_frac: float = 0.0) -> dict:
     fmt = dict(max_turns=max_turns, variant=variant, sci_libs=sci_libs)
     banned, excl, stats = banned_templates(), eval_ids(exclude or []), Counter()
+    rp = dict(replay=read_jsonl(replay) if replay and replay_frac else None, replay_frac=replay_frac)
     old_raw = read_jsonl(old)
     conv = [c for c in (convert(r, **fmt) for r in old_raw) if c is not None]
     stats["old_in"], stats["old_dropped_over_12_calls"] = len(old_raw), len(old_raw) - len(conv)
@@ -152,7 +184,7 @@ def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclud
     # a new t12all trace wins over a converted old one for the same id
     new_ids = {r["id"] for r in new_rows}
     t1_parts = [("new_teacher", dedup(new_rows)), ("old_teacher_converted", [r for r in dedup(old_rows) if r["id"] not in new_ids])]
-    manifests["T1"] = write(out, "T1", t1_parts, {"stats": dict(stats)})
+    manifests["T1"] = write(out, "T1", t1_parts, {"stats": dict(stats)}, **rp)
     if selfdistill is None or not selfdistill.exists():
         print(f"self-distilled file missing ({selfdistill}); skipping T2 and T3")
         return manifests
@@ -164,9 +196,9 @@ def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclud
     old_d = dedup(old_rows)
     t1_ids = {r["id"] for _, rs in t1_parts for r in rs}
     manifests["T2"] = write(out, "T2", [("old_teacher_converted", old_d), ("selfdistill", [r for r in sd if r["id"] not in {o["id"] for o in old_d}])],
-                            {"stats": {**stats, **sd_stats}})
+                            {"stats": {**stats, **sd_stats}}, **rp)
     manifests["T3"] = write(out, "T3", t1_parts + [("selfdistill", [r for r in sd if r["id"] not in t1_ids])],
-                            {"stats": {**stats, **sd_stats}, "selfdistill_dropped_id_collision": sum(r["id"] in t1_ids for r in sd)})
+                            {"stats": {**stats, **sd_stats}, "selfdistill_dropped_id_collision": sum(r["id"] in t1_ids for r in sd)}, **rp)
     return manifests
 
 
@@ -186,6 +218,8 @@ def main(argv=None):
     m.add_argument("--selfdistill")
     m.add_argument("--out", required=True)
     m.add_argument("--exclude-ids", nargs="*", default=[], help="jsonl files; rows with split != train (or bare id strings) are refused")
+    m.add_argument("--replay", help="replay jsonl (build_replay.py output); mixed into T1/T2/T3")
+    m.add_argument("--replay-frac", type=float, default=0.15, help="replay share of the final set (with --replay)")
     a = ap.parse_args(argv)
     fmt = dict(max_turns=a.max_turns, variant=a.variant or ("efficient_libs" if a.sci_libs else "efficient"), sci_libs=a.sci_libs)
     if a.cmd == "convert":
@@ -195,12 +229,13 @@ def main(argv=None):
         if bad:
             raise SystemExit(f"{len(bad)} converted rows fail validation, e.g. {bad[:3]}")
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text("".join(json.dumps(r) + "\n" for r in conv))
+        Path(a.out).write_text("".join(json.dumps(encode_tools(r)) + "\n" for r in conv))
         res = {"in": len(rows), "converted": len(conv), "dropped_over_max_calls": len(rows) - len(conv), **fmt}
     else:
         res = {k: {"rows": v["rows"], "by_source": v["by_source"]} for k, v in mix(
             Path(a.old), Path(a.new) if a.new else None, Path(a.selfdistill) if a.selfdistill else None,
-            Path(a.out), [Path(p) for p in a.exclude_ids], **fmt).items()}
+            Path(a.out), [Path(p) for p in a.exclude_ids],
+            replay=Path(a.replay) if a.replay else None, replay_frac=a.replay_frac, **fmt).items()}
     print(json.dumps(res))
     return res
 

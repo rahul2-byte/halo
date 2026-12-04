@@ -78,3 +78,34 @@ def test_bad_row_refused(tmp_path):
     write(tmp_path / "new.jsonl", [bad])
     with pytest.raises(SystemExit):
         b.mix(tmp_path / "old.jsonl", tmp_path / "new.jsonl", None, tmp_path / "o")
+
+
+def test_tools_written_as_json_string_and_replay_mix(tmp_path):
+    write(tmp_path / "old.jsonl", [old_row(str(i)) for i in range(17)])
+    rp = [{"prompt": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}],
+           "tools": (json.dumps([{"type": "function", "function": {"name": "f"}}]) if i % 2 else None),
+           "id": f"replay-{i}", "category": "chat", "source": "s", "license": "x"} for i in range(40)]
+    write(tmp_path / "replay.jsonl", rp)
+    out1, out2 = tmp_path / "o1", tmp_path / "o2"
+    for o in (out1, out2):
+        m = b.mix(tmp_path / "old.jsonl", None, None, o, replay=tmp_path / "replay.jsonl", replay_frac=0.15)
+    rows = [json.loads(l) for l in (out1 / "T1.jsonl").read_text().splitlines()]
+    assert (out1 / "T1.jsonl").read_bytes() == (out2 / "T1.jsonl").read_bytes()   # deterministic
+    assert len(rows) == 20 and m["T1"]["by_source"]["replay"] == 3                # 17 / 0.85 = 20
+    sb = [r for r in rows if r["id"].isdigit()]
+    assert all(isinstance(r["tools"], str) and json.loads(r["tools"]) == tool_schema(True) for r in sb)
+    assert all(r["tools"] is None or isinstance(r["tools"], str) for r in rows)
+    # JSON-string tools in an input row are decoded and validated, then re-encoded
+    s = old_row("z"); s = b.convert(s); s["tools"] = json.dumps(s["tools"])
+    write(tmp_path / "new.jsonl", [s])
+    b.mix(tmp_path / "old.jsonl", tmp_path / "new.jsonl", None, tmp_path / "o3")
+    assert any(json.loads(l)["id"] == "z" for l in (tmp_path / "o3" / "T1.jsonl").read_text().splitlines())
+    bad = b.convert(old_row("y")); bad["tools"] = json.dumps([{"x": 1}])
+    write(tmp_path / "new2.jsonl", [bad])
+    with pytest.raises(SystemExit):
+        b.mix(tmp_path / "old.jsonl", tmp_path / "new2.jsonl", None, tmp_path / "o4")
+
+
+def test_forbidden_includes_real_heldout():
+    f = run_eval.forbidden_train_templates()
+    assert {"opsd.capacity_factor", "opsd.local_peak_hour"} <= f

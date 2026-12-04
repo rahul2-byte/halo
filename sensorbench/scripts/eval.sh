@@ -18,10 +18,15 @@
 # (served name = its short name, into $OUT/<name>), sharing the one EVAL_DEADLINE_S budget. A failed run does not stop the
 # others. Writes $OUT/sweep_summary.json and prints a SWEEP_RESULT_JSON: line. Unset = the single-model behavior above.
 #
+# Real-data splits: --split train_real|eval_real|heldout_real builds items with `python -m sensorbench.generator.real.build`
+# (needs the raw data under data/real/, which job/Modal images do NOT have). There, package the split locally with
+# `python -m sensorbench.scripts.package_items --split heldout_real --n 200 --out items_heldout_real.tar`, upload it, and
+# pass it as --items_tar with --split heldout_real (ITEMS_TAR works for any split label; the tar holds <split>.jsonl + files/).
+#
 # Prepared item set: --items_tar <path in DATA_REPO> (or env ITEMS_TAR; a local file path also works) downloads the tar
 # (made by scripts/select_items.py: train.jsonl + files/) from the private dataset repo DATA_REPO (default
-# rahulsingh22/sensorbench), untars it into the data dir instead of building a split, and evaluates those items with
-# --split train semantics (held-out templates are still refused). --n/--offset/--templates still apply.
+# rahulsingh22/sensorbench), untars it into the data dir instead of building a split, and evaluates those items under the --split label given
+# (default train: held-out templates are still refused; the tar's <split>.jsonl must match the label). --n/--offset/--templates still apply.
 #
 # Variants (no-training settings): EVAL_VARIANTS="t8=;t16=--max_turns 16;t16e=--max_turns 16 --prompt_variant efficient --turn_reminder"
 # (name=extra run_eval flags, ';'-separated) runs every selected model x every variant on the same server and items, into
@@ -111,23 +116,24 @@ print("SWEEP_RESULT_JSON: " + json.dumps(rows, separators=(",", ":")), flush=Tru
 PYSUM
 }
 
-# fetch_items_tar <tar path in DATA_REPO | local file> <dest dir>: untars a prepared item set into dest (train.jsonl + files/)
+# fetch_items_tar <tar path in DATA_REPO | local file> <dest dir> [split=train]: untars a prepared item set into dest (<split>.jsonl + files/)
 fetch_items_tar() {
   local src="$1" dest="$2" local_tar="$1"
   if [ ! -f "$src" ]; then
     local_tar="$("${PY:-python}" -c "import os, sys; from huggingface_hub import hf_hub_download as d; print(d(repo_id=os.environ.get('DATA_REPO') or 'rahulsingh22/sensorbench', repo_type='dataset', filename=sys.argv[1]))" "$src")" || return 1
   fi
   tar -xf "$local_tar" -C "$dest" || return 1
-  [ -f "$dest/train.jsonl" ] || { echo "items tar has no train.jsonl" >&2; return 1; }
+  local want="${3:-train}"
+  [ -f "$dest/$want.jsonl" ] || { echo "items tar has no $want.jsonl (split label must match the tar)" >&2; return 1; }
 }
 
 # sourced (tests): only define the helpers above
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 MODEL="${1:?usage: eval.sh <hf_model_id> [--split eval|fresh|unseen] [--n N] [--seeds 0,1,2] [--out DIR]}"; shift
-SPLIT=eval; ITEMS_TAR_ARG="${ITEMS_TAR:-}"; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=(); OFFSET=0; TEMPLATES=""
+SPLIT=eval; SPLIT_GIVEN=0; ITEMS_TAR_ARG="${ITEMS_TAR:-}"; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=(); OFFSET=0; TEMPLATES=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --split) SPLIT="$2"; shift 2;; --n) N="$2"; shift 2;; --seeds) SEEDS="$2"; shift 2;;
+    --split) SPLIT="$2"; SPLIT_GIVEN=1; shift 2;; --n) N="$2"; shift 2;; --seeds) SEEDS="$2"; shift 2;;
     --out) OUT="$2"; shift 2;; --fresh-seed) FRESH_SEED="$2"; shift 2;;
     --offset) OFFSET="$2"; EXTRA+=(--offset "$2"); shift 2;; --templates) TEMPLATES="$2"; EXTRA+=(--templates "$2"); shift 2;;
     --items_tar) ITEMS_TAR_ARG="$2"; shift 2;;
@@ -135,7 +141,8 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
-[ -z "$ITEMS_TAR_ARG" ] || SPLIT=train   # a prepared set is always evaluated as train items
+[ -z "$ITEMS_TAR_ARG" ] || [ "$SPLIT_GIVEN" = 1 ] || SPLIT=train   # a prepared set without --split is evaluated as train items
+case "$SPLIT" in eval|fresh|unseen|train|train_real|eval_real|heldout_real) ;; *) echo "unknown --split $SPLIT" >&2; exit 2;; esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; cd "$ROOT"
 export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
 PY="${PYTHON:-python}"
@@ -150,7 +157,7 @@ cleanup() { [ -n "${VPID:-}" ] && { kill -TERM -- "-$VPID" 2>/dev/null || kill "
 trap cleanup EXIT
 
 SEED=0; { [ "$SPLIT" = fresh ] || [ "$SPLIT" = unseen ]; } && SEED="$FRESH_SEED"
-if [ "$SPLIT" = train ] && [ -n "$TEMPLATES" ]; then   # refuse held-out question types before building anything
+if { [ "$SPLIT" = train ] || [ "$SPLIT" = train_real ]; } && [ -n "$TEMPLATES" ]; then   # refuse held-out question types before building anything
   "$PY" -c "
 import sys
 from sensorbench.eval.run_eval import forbidden_train_templates
@@ -167,7 +174,7 @@ if v != '2.3.3':
 BUILD_N=(); [ -n "$N" ] && BUILD_N=(--n "$N")
 if [ -n "$ITEMS_TAR_ARG" ]; then
   echo "[eval.sh] items from tar $ITEMS_TAR_ARG (no split build)"
-  fetch_items_tar "$ITEMS_TAR_ARG" "$DATA"
+  fetch_items_tar "$ITEMS_TAR_ARG" "$DATA" "$SPLIT"
 elif [ "$SPLIT" = train ] && [ -n "$N" ]; then
   # --offset K / --templates: the train items are built as a prefix of the split, so build enough of them (K + N * ratio)
   BUILD_N=(--n "$("$PY" -c "
@@ -177,7 +184,14 @@ off, n, sel = int(sys.argv[1]), int(sys.argv[2]), [t for t in sys.argv[3].split(
 T = len(TRAIN_TEMPLATES)
 print(off + n * (-(-T // len(sel)) if sel else 1) + (T if sel else 0))" "$OFFSET" "$N" "$TEMPLATES")")
 fi
-[ -n "$ITEMS_TAR_ARG" ] || "$PY" -m sensorbench.generator.build --split "$SPLIT" --seed "$SEED" ${BUILD_N[@]+"${BUILD_N[@]}"} --out "$DATA"
+if [ -z "$ITEMS_TAR_ARG" ]; then
+  case "$SPLIT" in
+    train_real|eval_real|heldout_real)
+      [ -d "${SENSORBENCH_REAL_RAW:-data/real/raw}" ] || { echo "[eval.sh] $SPLIT needs raw data under data/real/ (not in job images): package locally with sensorbench/scripts/package_items.py and pass --items_tar" >&2; exit 2; }
+      "$PY" -m sensorbench.generator.real.build --split "$SPLIT" --seed "$SEED" ${BUILD_N[@]+"${BUILD_N[@]}"} --out "$DATA";;
+    *) "$PY" -m sensorbench.generator.build --split "$SPLIT" --seed "$SEED" ${BUILD_N[@]+"${BUILD_N[@]}"} --out "$DATA";;
+  esac
+fi
 
 LORA_NAMES=(); LORA_ARGS=()
 if [ -n "${LORA_ADAPTERS:-}" ]; then

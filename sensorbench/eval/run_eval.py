@@ -53,6 +53,11 @@ def forbidden_train_templates() -> set[str]:
         out |= set(HELDOUT_V2)
     except Exception:  # generator deps missing
         out |= {"missing.interpolation_completeness_gain_asset", "quality.longest_sentinel_aware_gap"}
+    try:  # real-data templates that exist only in heldout_real (opsd.*); the generic real.* ids are shared with train_real
+        from sensorbench.generator.real.templates import heldout_template_ids
+        out |= set(heldout_template_ids())
+    except Exception:
+        out |= {"opsd.capacity_factor", "opsd.local_peak_hour"}
     return out
 
 
@@ -308,7 +313,7 @@ def load_items(path: Path, n: int | None, offset: int = 0, templates: set[str] |
     """Skip the first ``offset`` items, keep only ``templates`` (if given), then take the first ``n``.
     On the train split, held-out templates are refused (and never returned)."""
     items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
-    if split == "train":
+    if split in ("train", "train_real"):
         banned = forbidden_train_templates()
         if templates and templates & banned:
             raise SystemExit(f"refusing held-out templates for train: {sorted(templates & banned)}")

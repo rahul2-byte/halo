@@ -106,6 +106,24 @@ def test_v1_prefix_byte_identical(tmp_path, monkeypatch):
     assert len(set(ids)) == 60
 
 
+def test_degenerate_seed_skipped(tmp_path, monkeypatch):
+    real, bad = v2.generate_v2, set()
+
+    def flaky(t, seed, split, *a, **k):
+        if not bad:
+            bad.add(seed)
+        if seed in bad:
+            raise RuntimeError("no non-degenerate item")
+        return real(t, seed, split, *a, **k)
+    monkeypatch.setattr(v2, "N_LEGACY", 24)
+    monkeypatch.setattr(v2, "generate_v2", flaky)
+    v2.build_v2_split("train", tmp_path / "a", n_train=60)
+    v2.build_v2_split("train", tmp_path / "b", n_train=60)
+    ra = (tmp_path / "a" / "train.jsonl").read_bytes()
+    assert ra == (tmp_path / "b" / "train.jsonl").read_bytes() and len(ra.splitlines()) == 60
+    assert len(bad) == 1
+
+
 def test_v2_build_deterministic_and_balanced(tmp_path):
     monkey_n = 40
     for d in ("a", "b"):

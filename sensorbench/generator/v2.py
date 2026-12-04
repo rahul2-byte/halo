@@ -167,7 +167,13 @@ def build_v2_split(split: str, out: Path, n_train: int = 10_000, per_template: i
                 if cnt[t] < quota[t]:
                     pending = True
                     sid = V2_TRAIN_SCHEMA_IDS[(cnt[t] + zlib.crc32(t.encode())) % len(V2_TRAIN_SCHEMA_IDS)]
-                    _write(out, split, generate_v2(t, s, "train", schema_id=sid, paraphrased=paraphrased), rows)
+                    while True:                        # a degenerate (template, seed) is skipped: next seed, deterministic
+                        try:
+                            task = generate_v2(t, s, "train", schema_id=sid, paraphrased=paraphrased)
+                            break
+                        except RuntimeError:
+                            s += 1
+                    _write(out, split, task, rows)
                     cnt[t] += 1
                     s += 1
     else:
