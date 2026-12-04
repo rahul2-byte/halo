@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One-command SensorBench eval (run inside the Halo image, repo root on PYTHONPATH, 1 GPU):
-#   bash sensorbench/scripts/eval.sh <hf_model_id> [--split eval|fresh|unseen] [--n N] [--seeds 0,1,2] [--out DIR] [--fresh-seed S]
-# Builds the split deterministically (eval: seed 0; fresh/unseen: --fresh-seed, default 0; unseen = v2-only question types never seen in training) into a temp dir, serves the model
+#   bash sensorbench/scripts/eval.sh <hf_model_id> [--split eval|fresh|unseen] [--n N] [--seeds 0,1,2] [--out DIR] [--fresh-seed S] [--offset K] [--templates a,b]
+# --split train --offset K --templates a,b: eval on TRAIN items (self-distillation); skips the first K, keeps only those
+# templates, refuses held-out templates. Builds the split deterministically (eval: seed 0; fresh/unseen: --fresh-seed, default 0; unseen = v2-only question types never seen in training) into a temp dir, serves the model
 # with vLLM (hermes tool parser, 16k context), runs the multi-turn tool loop with the training sandbox + grader.
 #
 # Endpoint mode (preferred by the competition guide): set VLLM_SERVER_URL=http://host:8000[/v1] and no server is
@@ -108,11 +109,12 @@ PYSUM
 # sourced (tests): only define the helpers above
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 MODEL="${1:?usage: eval.sh <hf_model_id> [--split eval|fresh|unseen] [--n N] [--seeds 0,1,2] [--out DIR]}"; shift
-SPLIT=eval; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=()
+SPLIT=eval; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=(); OFFSET=0; TEMPLATES=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --split) SPLIT="$2"; shift 2;; --n) N="$2"; shift 2;; --seeds) SEEDS="$2"; shift 2;;
     --out) OUT="$2"; shift 2;; --fresh-seed) FRESH_SEED="$2"; shift 2;;
+    --offset) OFFSET="$2"; EXTRA+=(--offset "$2"); shift 2;; --templates) TEMPLATES="$2"; EXTRA+=(--templates "$2"); shift 2;;
     --sandbox) EXTRA+=(--sandbox "$2"); shift 2;; --concurrency) EXTRA+=(--concurrency "$2"); shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
@@ -131,6 +133,13 @@ cleanup() { [ -n "${VPID:-}" ] && { kill -TERM -- "-$VPID" 2>/dev/null || kill "
 trap cleanup EXIT
 
 SEED=0; { [ "$SPLIT" = fresh ] || [ "$SPLIT" = unseen ]; } && SEED="$FRESH_SEED"
+if [ "$SPLIT" = train ] && [ -n "$TEMPLATES" ]; then   # refuse held-out question types before building anything
+  "$PY" -c "
+import sys
+from sensorbench.eval.run_eval import forbidden_train_templates
+bad = {t for t in sys.argv[1].split(',') if t} & forbidden_train_templates()
+sys.exit('refusing held-out templates for train: %s' % sorted(bad) if bad else 0)" "$TEMPLATES"
+fi
 "$PY" -c "
 import pandas, sys
 v = pandas.__version__
@@ -139,6 +148,15 @@ if v != '2.3.3':
     print('WARNING: pandas', v, '!= 2.3.3: item answers were validated under 2.3.3 and some (timezone ties) differ', file=sys.stderr)
 "
 BUILD_N=(); [ -n "$N" ] && BUILD_N=(--n "$N")
+if [ "$SPLIT" = train ] && [ -n "$N" ]; then
+  # --offset K / --templates: the train items are built as a prefix of the split, so build enough of them (K + N * ratio)
+  BUILD_N=(--n "$("$PY" -c "
+import sys
+from sensorbench.generator.templates import TRAIN_TEMPLATES
+off, n, sel = int(sys.argv[1]), int(sys.argv[2]), [t for t in sys.argv[3].split(',') if t]
+T = len(TRAIN_TEMPLATES)
+print(off + n * (-(-T // len(sel)) if sel else 1) + (T if sel else 0))" "$OFFSET" "$N" "$TEMPLATES")")
+fi
 "$PY" -m sensorbench.generator.build --split "$SPLIT" --seed "$SEED" ${BUILD_N[@]+"${BUILD_N[@]}"} --out "$DATA"
 
 LORA_NAMES=(); LORA_ARGS=()

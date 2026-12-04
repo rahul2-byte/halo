@@ -45,6 +45,17 @@ def heldout_templates(split: str | None = None) -> set[str]:
         return set()
 
 
+def forbidden_train_templates() -> set[str]:
+    """Templates that must never be trained on: the v1 held-out types plus the v2 held-out types."""
+    out = heldout_templates()
+    try:
+        from sensorbench.generator.v2 import HELDOUT_V2
+        out |= set(HELDOUT_V2)
+    except Exception:  # generator deps missing
+        out |= {"missing.interpolation_completeness_gain_asset", "quality.longest_sentinel_aware_gap"}
+    return out
+
+
 def tool_calls_left(messages: list[dict], max_turns: int, forced_final: bool, upto: int) -> int:
     """Tool calls the model may still make after the tool turn that ends at ``messages[upto]``.
     run_episode gives max_turns replies; the last must be the answer unless a forced final reply follows."""
@@ -292,8 +303,19 @@ def sandbox_selfcheck(sandbox, items: list[dict], data_root) -> tuple[bool, str]
     return ok, f"{res.render()!r} rc={res.returncode} timed_out={res.timed_out} ({time.time()-t0:.1f}s)"
 
 
-def load_items(path: Path, n: int | None) -> list[dict]:
+def load_items(path: Path, n: int | None, offset: int = 0, templates: set[str] | None = None,
+               split: str | None = None) -> list[dict]:
+    """Skip the first ``offset`` items, keep only ``templates`` (if given), then take the first ``n``.
+    On the train split, held-out templates are refused (and never returned)."""
     items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    if split == "train":
+        banned = forbidden_train_templates()
+        if templates and templates & banned:
+            raise SystemExit(f"refusing held-out templates for train: {sorted(templates & banned)}")
+        items = [it for it in items if it.get("template") not in banned]
+    items = items[offset:]
+    if templates:
+        items = [it for it in items if it.get("template") in templates]
     return items[:n] if n else items
 
 
@@ -305,6 +327,9 @@ def main(argv=None) -> dict:
     ap.add_argument("--split", default="eval")
     ap.add_argument("--items", default=None, help="jsonl path (default <data_root>/<split>.jsonl)")
     ap.add_argument("--n", type=int, default=None)
+    ap.add_argument("--offset", type=int, default=0, help="skip the first K items (train split: e.g. 2000 = past the sft pool)")
+    ap.add_argument("--templates", default="", help="comma-separated template ids: only items of these templates "
+                    "(held-out templates are refused for --split train)")
     ap.add_argument("--seeds", default="0,1,2")
     ap.add_argument("--out", required=True, help="output dir (outside the repo)")
     ap.add_argument("--concurrency", type=int, default=32)
@@ -328,7 +353,11 @@ def main(argv=None) -> dict:
     args.seeds_list = [int(s) for s in args.seeds.split(",") if s.strip()]
 
     data_root = Path(args.data_root)
-    items = load_items(Path(args.items) if args.items else data_root / f"{args.split}.jsonl", args.n)
+    sel_templates = {t.strip() for t in args.templates.split(",") if t.strip()}
+    items = load_items(Path(args.items) if args.items else data_root / f"{args.split}.jsonl", args.n,
+                       args.offset, sel_templates or None, args.split)
+    if not items:
+        sys.exit("[eval] no items selected (check --offset/--templates)")
     sandbox = make_sandbox(args.sandbox)
     backend = getattr(sandbox, "name", type(sandbox).__name__)
     print(f"[eval] model={args.model} items={len(items)} seeds={args.seeds_list} sandbox={backend}", flush=True)
@@ -351,7 +380,7 @@ def main(argv=None) -> dict:
     api_rate = n_api / len(records) if records else 1.0
     status["api_fail_rate"] = api_rate
     status["ok"] = bool(records) and not status.get("server_dead") and api_rate <= args.max_api_fail_rate
-    conditions = {"model": args.model, "split": args.split, "n": len(items), "seeds": args.seeds_list,
+    conditions = {"model": args.model, "split": args.split, "n": len(items), "offset": args.offset, "templates": sorted(sel_templates), "seeds": args.seeds_list,
                   "max_turns": args.max_turns, "temperature": args.temperature, "top_p": args.top_p,
                   "max_tokens": args.max_tokens, "prompt_variant": args.prompt_variant, "turn_reminder": args.turn_reminder,
                   "final_answer_on_limit": args.final_answer_on_limit, "sandbox_backend": backend, "stateful_sandbox": args.stateful_sandbox, "concurrency": args.concurrency,
