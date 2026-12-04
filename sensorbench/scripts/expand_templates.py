@@ -42,6 +42,8 @@ for d in (WORK, CAND, REJ):
 DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 MISTRAL_LARGE, CODESTRAL, MISTRAL_SMALL = "mistral-large-latest", "codestral-latest", "mistral-small-latest"
 CAP = {"mistral": 4.5, "nebius": 4.5, "openrouter": 3.0}
+TOKENS = {"code": 7000}  # base max_tokens for code-writing calls (code, repair); doubled once on a length stop
+REASONING_EFFORT: list = []  # [low|medium|high] when --reasoning-effort is given
 MODEL_OVERRIDE: dict = {}  # stage -> "provider:model" from the CLI; empty means the built-in defaults
 
 FAMILIES = {
@@ -155,7 +157,11 @@ def chat(model: str, messages: list, *, json_mode=False, max_tokens=6000, temper
         kw["extra_body"] = {"reasoning_effort": "none"}
     if json_mode:
         kw["response_format"] = {"type": "json_object"}
-    last = None
+    if REASONING_EFFORT:
+        eff = REASONING_EFFORT[0]
+        kw["extra_body"] = {**kw.get("extra_body", {}), **({"reasoning": {"effort": eff}} if provider == "openrouter"
+                                                           else {"reasoning_effort": eff})}
+    last, grown = None, False
     for attempt in range(3):
         try:
             r = _clients[provider].chat.completions.create(**kw)
@@ -164,13 +170,41 @@ def chat(model: str, messages: list, *, json_mode=False, max_tokens=6000, temper
             txt = r.choices[0].message.content or ""
             if isinstance(txt, list):  # Mistral may return content chunks
                 txt = "".join(c.get("text", "") for c in txt if isinstance(c, dict) and c.get("type") == "text")
-            return re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+            txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+            if (getattr(r.choices[0], "finish_reason", None) == "length" or not txt) and not grown:
+                grown = True  # reasoning (or a long answer) used the whole budget: retry once with twice as much
+                kw["max_tokens"] *= 2
+                continue
+            return txt
         except Exception as exc:  # noqa: BLE001
             last = exc
             if getattr(exc, "status_code", None) in (401, 403):
                 raise
+            if getattr(exc, "status_code", None) == 400 and "reasoning" in str(exc).lower() and "extra_body" in kw:
+                kw.pop("extra_body")  # provider does not accept the reasoning option: go on without it
+                continue
             time.sleep(3 * (attempt + 1))
     raise last  # type: ignore[misc]
+
+
+def code_error(code: str) -> str | None:
+    if not code.strip():
+        return "empty reply"
+    try:
+        ast.parse(code)
+    except SyntaxError as exc:
+        return f"unparseable: {exc.msg}"
+    return None
+
+
+def write_code(path: Path, code: str) -> bool:
+    """Write a candidate module only when it is non-empty and parses; otherwise leave any existing file alone."""
+    err = code_error(code)
+    if err:
+        print("not writing", path.name, "-", err)
+    else:
+        path.write_text(code)
+    return err is None
 
 
 def code_block(txt: str) -> str:
@@ -453,11 +487,11 @@ def stage_code(a):
         msgs = [{"role": "system", "content": "You are an expert Python/pandas engineer writing verifiable benchmark templates."},
                 {"role": "user", "content": f"{iface}\n\n=====\n{MODULE_RULES}\n\n{spec_text(s)}"}]
         try:
-            code = code_block(chat(model, msgs, max_tokens=7000, temperature=0.2, tag=f"code:{k}"))
+            code = code_block(chat(model, msgs, max_tokens=TOKENS["code"], temperature=0.2, tag=f"code:{k}"))
         except CapReached:
             return
-        (CAND / f"{s['family']}_{s['name']}.py").write_text(code)
-        print("wrote", k, model, len(code))
+        if write_code(CAND / f"{s['family']}_{s['name']}.py", code):
+            print("wrote", k, model, len(code))
 
     with ThreadPoolExecutor(max_workers=min(a.concurrency, 4)) as ex:
         list(ex.map(work, todo))
@@ -779,8 +813,11 @@ def stage_repair(a):
                 {"role": "user", "content": f"{iface}\n\n=====\n{MODULE_RULES}\n\nHere is your previous module:\n```python\n{path.read_text()}\n```\n"
                                               f"It failed verification at stage '{v['stage']}': {fb}{extra}\nReturn the corrected full module."}]
         try:
-            code = code_block(chat(model_for("repair", MISTRAL_LARGE), msgs, max_tokens=7000, temperature=0.2, tag=f"repair:{key}"))
+            code = code_block(chat(model_for("repair", MISTRAL_LARGE), msgs, max_tokens=TOKENS["code"], temperature=0.2, tag=f"repair:{key}"))
         except CapReached:
+            return
+        if code_error(code):  # never replace a candidate with junk
+            print("repair discarded", key, "-", code_error(code), flush=True)
             return
         with vlock:
             (REJ / f"{key}.attempt{v.get('repaired', 0)}.py").write_text(path.read_text())
@@ -939,6 +976,10 @@ def main(argv=None):
     ap.add_argument("--solver-repair", action="store_true")
     ap.add_argument("--sample", type=int, default=40)
     ap.add_argument("--max-skel", type=int, default=10)
+    ap.add_argument("--max-tokens-code", type=int, default=TOKENS["code"],
+                    help="base max_tokens for code and repair calls (doubled once if the reply is cut off or empty)")
+    ap.add_argument("--reasoning-effort", choices=("low", "medium", "high"), default=None,
+                    help="passed as reasoning_effort when the provider accepts it")
     ap.add_argument("--cap-mistral", type=float, default=CAP["mistral"], help="USD cap incl. all previously logged spend")
     ap.add_argument("--cap-nebius", type=float, default=CAP["nebius"], help="USD cap incl. all previously logged spend")
     ap.add_argument("--cap-openrouter", type=float, default=CAP["openrouter"], help="USD cap incl. all previously logged spend")
@@ -950,6 +991,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     CAP.update(mistral=a.cap_mistral, nebius=a.cap_nebius, openrouter=a.cap_openrouter)
     MODEL_OVERRIDE.clear()
+    TOKENS["code"] = a.max_tokens_code
+    REASONING_EFFORT[:] = [a.reasoning_effort] if a.reasoning_effort else []
     for stage in ("spec", "schemas", "code", "repair", "solver", "paraphrase"):
         if getattr(a, f"{stage}_model"):
             parse_model(getattr(a, f"{stage}_model"))  # fail before any call on a bad name

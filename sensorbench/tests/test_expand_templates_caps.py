@@ -111,3 +111,59 @@ def test_model_flags_route_provider_and_price(work, monkeypatch):
     with pytest.raises(et.CapReached):
         et.chat("openrouter:openai/gpt-6.2-sol", [{"role": "user", "content": "x"}])
     et.CAP["openrouter"] = 3.0
+
+
+def _fake_resp(content, finish="stop"):
+    from types import SimpleNamespace as NS
+    return NS(choices=[NS(message=NS(content=content), finish_reason=finish)], usage=NS(prompt_tokens=10, completion_tokens=5))
+
+
+def _client(script, seen):
+    from types import SimpleNamespace as NS
+
+    def create(**kw):
+        seen.append(kw)
+        return script[min(len(seen) - 1, len(script) - 1)]
+    return NS(chat=NS(completions=NS(create=create)))
+
+
+def test_chat_doubles_max_tokens_once_on_length_or_empty(work, monkeypatch):
+    seen = []
+    monkeypatch.setitem(et._clients, "nebius", _client([_fake_resp("", "length"), _fake_resp("x = 1", "stop")], seen))
+    out = et.chat("nebius:moonshotai/Kimi-K3.1-Pro", [{"role": "user", "content": "q"}], max_tokens=7000)
+    assert out == "x = 1" and [k["max_tokens"] for k in seen] == [7000, 14000]
+
+
+def test_reasoning_effort_passed_and_dropped_on_400(work, monkeypatch):
+    seen = []
+
+    class Bad(Exception):
+        status_code = 400
+
+    def create(**kw):
+        seen.append(kw)
+        if "extra_body" in kw:
+            raise Bad("unknown field reasoning_effort")
+        return _fake_resp("ok")
+
+    from types import SimpleNamespace as NS
+    monkeypatch.setitem(et._clients, "nebius", NS(chat=NS(completions=NS(create=create))))
+    et.REASONING_EFFORT[:] = ["low"]
+    try:
+        assert et.chat("nebius:zai-org/GLM-5.4", [{"role": "user", "content": "q"}]) == "ok"
+    finally:
+        et.REASONING_EFFORT.clear()
+    assert seen[0]["extra_body"] == {"reasoning_effort": "low"} and "extra_body" not in seen[1]
+
+
+def test_code_stage_never_writes_empty_or_broken_file(work, monkeypatch):
+    (work / "cand").mkdir()
+    (work / "specs.json").write_text(json.dumps({"a.easy": {"family": "a", "name": "n", "tier": "easy"},
+                                                 "b.easy": {"family": "b", "name": "m", "tier": "easy"}}))
+    monkeypatch.setattr(et, "load_env", lambda: None)
+    monkeypatch.setattr(et, "interface_text", lambda: "iface")
+    replies = {"a": "", "b": "```python\ndef build(:\n```"}
+    monkeypatch.setattr(et, "chat", lambda model, msgs, **kw: replies["a" if "ID = a." in msgs[-1]["content"] else "b"])
+    et.stage_code(type("A", (), {"only": None, "concurrency": 1})())
+    assert list((work / "cand").iterdir()) == []
+    assert et.code_error("x = 1") is None
