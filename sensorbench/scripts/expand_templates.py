@@ -148,7 +148,7 @@ def chat(model: str, messages: list, *, json_mode=False, max_tokens=6000, temper
     if provider not in _clients:
         load_env()
         _clients[provider] = OpenAI(base_url=PROVIDERS[provider]["url"], api_key=os.environ[PROVIDERS[provider]["key"]],
-                                    max_retries=0)
+                                    max_retries=4)
     kw = dict(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens, timeout=240)
     if provider == "mistral" and model == MISTRAL_LARGE:  # reasoning model: keep thinking short, leave headroom for it
         kw["extra_body"] = {"reasoning_effort": "low"}
@@ -699,7 +699,7 @@ def solver_check(tasks, model=DEEPSEEK, conc=4, max_fail=2, req_cap=400) -> dict
     load_env()
     from openai import OpenAI
     provider, model = pick_model(model, "solver")
-    client = OpenAI(base_url=PROVIDERS[provider]["url"], api_key=os.environ[PROVIDERS[provider]["key"]], max_retries=0)
+    client = OpenAI(base_url=PROVIDERS[provider]["url"], api_key=os.environ[PROVIDERS[provider]["key"]], max_retries=4)
     root = Path(os.environ.get("EXPAND_SCRATCH", "/tmp/expand_verify"))
     args = ap.Namespace(model=model, retries=2, pace=0.1, temperature=0.3, top_p=0.95, max_tokens=4096, request_timeout=180, data_root=str(root), max_turns=8)
     budget = tt.Budget(req_cap)
