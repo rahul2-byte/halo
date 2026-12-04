@@ -30,7 +30,13 @@ class ContextOverflow(Exception):
     """Prompt no longer fits the model's context: a wrong answer (episode never finished), not an infra failure."""
 
 
-def heldout_templates() -> set[str]:
+def heldout_templates(split: str | None = None) -> set[str]:
+    if split == "unseen":  # every template in this split is a question type the warm-up models never trained on
+        try:
+            from sensorbench.generator.v2 import UNSEEN_TEMPLATES
+            return set(UNSEEN_TEMPLATES)
+        except Exception:  # generator deps missing
+            return set()
     try:
         from sensorbench.generator.templates import ALL_TEMPLATES, TRAIN_TEMPLATES
         return set(ALL_TEMPLATES) - set(TRAIN_TEMPLATES)
@@ -281,7 +287,7 @@ def main(argv=None) -> dict:
     sandbox.close()
     status = dict(getattr(run_all, "status", {}))
 
-    summary = aggregate(records, heldout_templates())
+    summary = aggregate(records, heldout_templates(args.split))
     n_api = sum(1 for r in records if r["failure"] == "api")
     api_rate = n_api / len(records) if records else 1.0
     status["api_fail_rate"] = api_rate

@@ -1,4 +1,4 @@
-"""CLI: python -m sensorbench.generator.build --split train|eval|fresh --n N --seed S --out data/sensorbench/"""
+"""CLI: python -m sensorbench.generator.build --split train|eval|fresh|unseen --n N --seed S --out data/sensorbench/"""
 from __future__ import annotations
 
 import argparse
@@ -15,7 +15,7 @@ from .templates import ALL_TEMPLATES, TRAIN_TEMPLATES
 
 FAMILY_ABBR = {"resample": "rs", "rolling": "ro", "anomaly": "an", "joins": "jn", "timezones": "tz"}
 TIER_ABBR = {"easy": "easy", "medium": "med", "hard": "hard"}
-DEFAULT_N = {"train": 6000, "eval": 600, "fresh": 600}
+DEFAULT_N = {"train": 6000, "eval": 600, "fresh": 600, "unseen": 120}
 MAX_ATTEMPTS = 60
 
 
@@ -51,6 +51,9 @@ def generate(template_id: str, seed: int, split: str) -> Task:
 
 
 def build_split(split: str, n: int, seed: int, out: Path) -> dict:
+    if split == "unseen":
+        from .v2 import build_unseen  # lazy: v2 imports this module
+        return build_unseen(n, seed, out)
     templates = list(TRAIN_TEMPLATES) if split == "train" else list(ALL_TEMPLATES)
     base = SPLIT_SEED_BASE[split] + seed
     rows = []
@@ -70,7 +73,7 @@ def build_split(split: str, n: int, seed: int, out: Path) -> dict:
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--split", required=True, choices=["train", "eval", "fresh"])
+    ap.add_argument("--split", required=True, choices=["train", "eval", "fresh", "unseen"])
     ap.add_argument("--n", type=int, default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="data/sensorbench/")

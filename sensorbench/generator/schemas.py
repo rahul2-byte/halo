@@ -105,7 +105,7 @@ UNIT_RANGE.update({"mm/s": (1, 12)})
 TRAIN_SCHEMA_IDS = ("fleet_v1", "fleet_v2", "meter_v1", "hvac_v1")
 HELDOUT_SCHEMA_IDS = ("grid_v3", "plant_v4", "cold_v5")
 
-SPLIT_SEED_BASE = {"train": 0, "eval": 1_000_000, "fresh": 2_000_000}
+SPLIT_SEED_BASE = {"train": 0, "eval": 1_000_000, "fresh": 2_000_000, "unseen": 3_000_000}
 
 
 def is_held(split: str) -> bool:
