@@ -10,13 +10,18 @@ Answers/oracles are never passed to a session; only the CSV files are.
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import resource
+import select
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -26,6 +31,9 @@ DEFAULT_TIMEOUT = 10.0
 DEFAULT_MEMORY_MB = 1024
 MAX_OUTPUT_CHARS = 4000
 NO_OUTPUT_TEXT = "(no output — use print() to show values)"  # single source: RunResult.render feeds eval, teacher and Halo env
+
+
+SESSION_RESTARTED_TEXT = "[session restarted: earlier variables are gone]"
 
 
 class SandboxInfraError(RuntimeError):
@@ -39,6 +47,7 @@ class RunResult:
     returncode: int | None = 0
     timed_out: bool = False
     timeout: float = DEFAULT_TIMEOUT
+    session_restarted: bool = False  # stateful sessions only: the worker was killed and replaced
 
     @property
     def ok(self) -> bool:
@@ -49,6 +58,8 @@ class RunResult:
         parts = [p.rstrip("\n") for p in (self.stdout, self.stderr) if p and p.strip()]
         if self.timed_out:
             parts.append(f"Execution exceeded the {self.timeout:g} s time limit and was killed.")
+        if self.session_restarted:
+            parts.append(SESSION_RESTARTED_TEXT)
         text = "\n".join(parts) or NO_OUTPUT_TEXT
         return truncate(text, limit)
 
@@ -106,11 +117,15 @@ _CHILD_ENV = {
 }
 
 
-def _limits(memory_mb: int, timeout: float):
+WORKER_CPU_CAP = 3600  # hard RLIMIT_CPU of a stateful worker; the worker sets the soft limit per call
+
+
+def _limits(memory_mb: int, timeout: float, cpu: int | None = None):
     def apply():
         resource.setrlimit(resource.RLIMIT_AS, (memory_mb * 2**20, memory_mb * 2**20))
-        cpu = int(timeout) + 2
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+        cpu_s = int(timeout) + 2 if cpu is None else cpu
+        cpu_lim = cpu_s
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
         resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 2**20, 64 * 2**20))
     return apply
 
@@ -123,7 +138,6 @@ def _run_argv(argv: list[str], cwd: str | None, env: dict, timeout: float, memor
         )
     except OSError as exc:
         raise SandboxInfraError(f"cannot start sandbox process: {exc}") from exc
-    import signal
     try:
         out, err = proc.communicate(timeout=timeout)
         timed_out = False
@@ -138,6 +152,149 @@ def _run_argv(argv: list[str], cwd: str | None, env: dict, timeout: float, memor
     return RunResult(dec(out), dec(err), proc.returncode, timed_out, timeout)
 
 
+# --------------------------------------------------------------------------------------------------------------
+# Stateful mode: one long-lived worker per session. Requests/responses are length-prefixed JSON (4-byte big-endian
+# length) over the worker's stdin/stdout pipes. The worker dup()s those pipes to private fds and points fds 0/1 at
+# /dev/null, so nothing the model code prints (or reads) can touch the framing; model stdout/stderr are captured
+# in memory per call. Same rlimits/env/jail as stateless runs; only RLIMIT_CPU is re-armed per call.
+# --------------------------------------------------------------------------------------------------------------
+_WORKER_SRC = r'''
+import json, os, resource, struct, sys, traceback
+CAP = %d
+class Cap:
+    encoding = "utf-8"
+    errors = "strict"
+    def __init__(self):
+        self.parts, self.n = [], 0
+    def write(self, t):
+        if not isinstance(t, str):
+            raise TypeError("write() argument must be str, not " + type(t).__name__)
+        if self.n < CAP:
+            t2 = t[: CAP - self.n]
+            self.parts.append(t2)
+            self.n += len(t2)
+        return len(t)
+    def flush(self): pass
+    def isatty(self): return False
+    def writable(self): return True
+    def getvalue(self): return "".join(self.parts)
+def read_exact(fd, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+def main():
+    cin, cout = os.dup(0), os.dup(1)
+    dn = os.open(os.devnull, os.O_RDWR)
+    os.dup2(dn, 0)
+    os.dup2(dn, 1)
+    g = {"__name__": "__main__", "__builtins__": __builtins__}
+    while True:
+        head = read_exact(cin, 4)
+        if head is None:
+            return
+        req = json.loads(read_exact(cin, struct.unpack(">I", head)[0]).decode("utf-8"))
+        try:
+            used = resource.getrusage(resource.RUSAGE_SELF)
+            hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
+            soft = int(used.ru_utime + used.ru_stime + req["timeout"]) + 2
+            resource.setrlimit(resource.RLIMIT_CPU, (soft if hard == resource.RLIM_INFINITY else min(soft, hard), hard))
+        except (ValueError, OSError):
+            pass
+        out, err = Cap(), Cap()
+        old = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = out, err
+        rc = 0
+        try:
+            exec(compile(req["code"], "<string>", "exec"), g)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        except BaseException:
+            et, ev, tb = sys.exc_info()
+            rc = 1
+            try:
+                traceback.print_exception(et, ev, tb.tb_next if tb else None, file=err)
+            except BaseException:
+                err.write(repr(ev) + "\n")
+        finally:
+            sys.stdout, sys.stderr = old
+        data = json.dumps({"stdout": out.getvalue(), "stderr": err.getvalue(), "returncode": rc}).encode("utf-8")
+        _write_all(cout, struct.pack(">I", len(data)) + data)
+def _write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+main()
+''' % (10 * MAX_OUTPUT_CHARS)
+
+
+class _Worker:
+    """Parent side of one stateful worker process."""
+
+    def __init__(self, argv, cwd, env, preexec):
+        self.stderr_file = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(
+                argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr_file,
+                start_new_session=True, preexec_fn=preexec)
+        except OSError as exc:
+            self.stderr_file.close()
+            raise SandboxInfraError(f"cannot start sandbox process: {exc}") from exc
+
+    def _read_exact(self, n: int, deadline: float) -> bytes | None:
+        """n bytes from the worker, or None on EOF; raises TimeoutError past the deadline."""
+        fd, buf = self.proc.stdout.fileno(), b""
+        while len(buf) < n:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                raise TimeoutError
+            chunk = os.read(fd, n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    def call(self, code: str, timeout: float) -> dict | None:
+        """The worker's response dict; None if the worker died; raises TimeoutError on the wall-clock limit."""
+        deadline = time.monotonic() + timeout
+        payload = json.dumps({"code": code, "timeout": timeout}).encode("utf-8")
+        try:
+            self.proc.stdin.write(struct.pack(">I", len(payload)) + payload)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            return None
+        head = self._read_exact(4, deadline)
+        body = None if head is None else self._read_exact(struct.unpack(">I", head)[0], deadline)
+        return None if body is None else json.loads(body.decode("utf-8"))
+
+    def stderr_tail(self) -> str:
+        try:
+            self.stderr_file.seek(0, os.SEEK_END)
+            size = self.stderr_file.tell()
+            self.stderr_file.seek(max(0, size - 4 * MAX_OUTPUT_CHARS))
+            return self.stderr_file.read().decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return ""
+
+    def kill(self) -> int | None:
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        for f in (self.proc.stdin, self.proc.stdout, self.stderr_file):
+            try:
+                f.close()
+            except OSError:
+                pass
+        return self.proc.returncode
+
+
 class _DirSession:
     def __init__(self, files: Mapping[str, bytes]):
         self.workdir = tempfile.mkdtemp(prefix="sb_work_")
@@ -148,16 +305,52 @@ class _DirSession:
             self.close()
             raise
 
+    stateful = False
+    _worker: _Worker | None = None
+
+    def _worker_spec(self):
+        """(argv, cwd, env, preexec_fn) to start this session's persistent worker; backends override."""
+        raise SandboxInfraError("stateful sessions are not supported by this backend")
+
+    def _run_stateful(self, code: str, timeout: float) -> RunResult:
+        if self._worker is None:
+            self._worker = _Worker(*self._worker_spec())
+        w = self._worker
+        try:
+            resp = w.call(code, timeout)
+        except TimeoutError:
+            self._worker = None
+            w.kill()
+            return RunResult("", "", -signal.SIGKILL, True, timeout, session_restarted=True)
+        if resp is None:  # worker crashed (OOM kill, segfault, os._exit, ...)
+            self._worker = None
+            time.sleep(0.05)
+            rc = w.kill()
+            tail = w.stderr_tail().rstrip("\n")
+            msg = f"Sandbox worker process died unexpectedly (exit code {rc})."
+            return RunResult("", f"{tail}\n{msg}" if tail.strip() else msg, rc if rc is not None else -1, False,
+                             timeout, session_restarted=True)
+        return RunResult(resp["stdout"], resp["stderr"], resp["returncode"], False, timeout)
+
     def close(self) -> None:
+        w, self._worker = self._worker, None
+        if w is not None:
+            w.kill()
         shutil.rmtree(self.workdir, ignore_errors=True)
 
 
 class _SubprocessSession(_DirSession):
-    def __init__(self, files, memory_mb):
+    def __init__(self, files, memory_mb, stateful=False):
         super().__init__(files)
-        self.memory_mb = memory_mb
+        self.memory_mb, self.stateful = memory_mb, stateful
+
+    def _worker_spec(self):
+        return ([sys.executable, "-I", "-c", _WORKER_SRC], self.workdir, dict(_CHILD_ENV, HOME=self.workdir),
+                _limits(self.memory_mb, 0, cpu=WORKER_CPU_CAP))
 
     def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        if self.stateful:
+            return self._run_stateful(code, timeout)
         env = dict(_CHILD_ENV, HOME=self.workdir)
         return _run_argv([sys.executable, "-I", "-c", code], self.workdir, env, timeout, self.memory_mb)
 
@@ -168,8 +361,8 @@ class SubprocessBackend:
     def __init__(self, memory_mb: int = DEFAULT_MEMORY_MB, **_):
         self.memory_mb = memory_mb
 
-    def open_session(self, files: Mapping[str, bytes]):
-        return _SubprocessSession(files, self.memory_mb)
+    def open_session(self, files: Mapping[str, bytes], stateful: bool = False):
+        return _SubprocessSession(files, self.memory_mb, stateful)
 
     def close(self) -> None:
         pass
@@ -210,9 +403,12 @@ def _python_ro_paths() -> list[str]:
 
 
 class _BwrapSession(_DirSession):
-    def __init__(self, files, memory_mb, bwrap):
+    def __init__(self, files, memory_mb, bwrap, stateful=False):
         super().__init__(files)
-        self.memory_mb, self.bwrap = memory_mb, bwrap
+        self.memory_mb, self.bwrap, self.stateful = memory_mb, bwrap, stateful
+
+    def _worker_spec(self):
+        return self._argv(_WORKER_SRC), None, {}, _limits(self.memory_mb, 0, cpu=WORKER_CPU_CAP)
 
     def _argv(self, code: str) -> list[str]:
         a = [self.bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
@@ -230,6 +426,8 @@ class _BwrapSession(_DirSession):
         return a + [sys.executable, "-I", "-c", code]
 
     def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        if self.stateful:
+            return self._run_stateful(code, timeout)
         return _run_argv(self._argv(code), None, {}, timeout, self.memory_mb)
 
 
@@ -245,8 +443,8 @@ class BwrapBackend:
         if not probe.ok:
             raise SandboxInfraError(f"bwrap probe failed: {probe.render()}")
 
-    def open_session(self, files: Mapping[str, bytes]):
-        return _BwrapSession(files, self.memory_mb, self.bwrap)
+    def open_session(self, files: Mapping[str, bytes], stateful: bool = False):
+        return _BwrapSession(files, self.memory_mb, self.bwrap, stateful)
 
     def close(self) -> None:
         pass
@@ -305,7 +503,8 @@ def harden_paths(*paths: str | os.PathLike) -> None:
         # every parent directory the jail uid could use to traverse stays as is; the data itself is unreadable.
 
 
-def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool, nproc: int = DEFAULT_JAIL_NPROC):
+def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool, nproc: int = DEFAULT_JAIL_NPROC,
+                  cpu: int | None = None):
     def apply():
         os.umask(0o077)
         if net:
@@ -320,8 +519,8 @@ def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool,
             os._exit(111)  # privilege drop failed: never run model code as root
         mb = memory_mb * 2**20
         resource.setrlimit(resource.RLIMIT_AS, (mb, mb))
-        cpu = int(timeout) + 2
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+        cpu_s = int(timeout) + 2 if cpu is None else cpu
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s))
         resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 2**20, 64 * 2**20))
         resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
         resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
@@ -330,7 +529,8 @@ def _jail_preexec(uid: int, gid: int, memory_mb: int, timeout: float, net: bool,
 
 
 class _UidJailSession(_DirSession):
-    def __init__(self, backend: "UidJailBackend", files):
+    def __init__(self, backend: "UidJailBackend", files, stateful=False):
+        self.stateful = stateful
         os.makedirs(backend.base, mode=0o711, exist_ok=True)
         os.chmod(backend.base, 0o711)  # traversable, not listable
         self.workdir = tempfile.mkdtemp(prefix="s_", dir=backend.base)
@@ -345,7 +545,14 @@ class _UidJailSession(_DirSession):
             self.close()
             raise
 
+    def _worker_spec(self):
+        b = self.backend
+        pre = _jail_preexec(b.uid, b.gid, b.memory_mb, 0, b.net_isolated, b.nproc, cpu=WORKER_CPU_CAP)
+        return [sys.executable, "-I", "-c", _WORKER_SRC], self.workdir, scrubbed_env(self.workdir), pre
+
     def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        if self.stateful:
+            return self._run_stateful(code, timeout)
         b = self.backend
         pre = _jail_preexec(b.uid, b.gid, b.memory_mb, timeout, b.net_isolated, b.nproc)
         return _run_argv([sys.executable, "-I", "-c", code], self.workdir, scrubbed_env(self.workdir), timeout,
@@ -376,8 +583,8 @@ class UidJailBackend:
                 log.warning("uidjail: cannot unshare the network namespace; network is NOT isolated")
                 _net_warned = True
 
-    def open_session(self, files: Mapping[str, bytes]):
-        return _UidJailSession(self, files)
+    def open_session(self, files: Mapping[str, bytes], stateful: bool = False):
+        return _UidJailSession(self, files, stateful)
 
     def close(self) -> None:
         pass
@@ -418,7 +625,9 @@ class HaloBackend:
         self._ex = build_sandbox(halo_backend, memory_limit_mb=memory_mb, **options)
         self.confined = bool(getattr(self._ex, "isolated", False))
 
-    def open_session(self, files: Mapping[str, bytes]):
+    def open_session(self, files: Mapping[str, bytes], stateful: bool = False):
+        if stateful:
+            raise SandboxInfraError("stateful sessions are not supported by the halo backends")
         return _HaloSession(self._ex.open_session(), files)
 
     def close(self) -> None:

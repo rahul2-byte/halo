@@ -31,12 +31,12 @@ from sensorbench.sandbox import (
 MAX_TOOL_CALLS_PER_TURN = 5
 
 
-def tool_schema() -> list[dict]:
+def tool_schema(stateful: bool = False) -> list[dict]:
     return [{
         "type": "function",
         "function": {
             "name": prompts.TOOL_NAME,
-            "description": prompts.TOOL_DESCRIPTION,
+            "description": prompts.TOOL_DESCRIPTION_STATEFUL if stateful else prompts.TOOL_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {"code": {"type": "string", "description": prompts.CODE_PARAM_DESCRIPTION}},
@@ -132,9 +132,10 @@ def run_episode(
     system_prompt: str = prompts.SYSTEM_PROMPT,
     max_turns: int = 8,
     timeout: float = DEFAULT_TIMEOUT,
+    stateful: bool = False,
 ) -> EpisodeResult:
     messages: list[dict] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": item["prompt"]}]
-    tools = tool_schema()
+    tools = tool_schema(stateful)
     completed = False
     session = None
     try:
@@ -149,7 +150,8 @@ def run_episode(
                 completed = True
                 break
             if session is None:
-                session = sandbox.open_session(load_task_files(item.get("files"), data_root))
+                files = load_task_files(item.get("files"), data_root)
+                session = sandbox.open_session(files, stateful=True) if stateful else sandbox.open_session(files)
             messages.extend(execute_tool_calls(calls, session, timeout))
     finally:
         if session is not None:
@@ -206,6 +208,7 @@ if HALO_AVAILABLE:
             memory_limit_mb: int = DEFAULT_MEMORY_MB,
             system_prompt: str | None = None,
             sandbox: Any = None,
+            stateful_sandbox: bool = False,
             protect_paths: list | None = None,
             tamper_penalty: float | None = None,
             tamper_zero_objective: bool = False,
@@ -218,6 +221,7 @@ if HALO_AVAILABLE:
             self.tamper_zero_objective = bool(tamper_zero_objective)
             self.tamper_scan_final = bool(tamper_scan_final)
             self.code_timeout = code_timeout
+            self.stateful_sandbox = bool(stateful_sandbox)  # persistent notebook-style session per episode; default off
             self._sessions: dict[int, Any] = {}
             self.sandbox = sandbox or make_sandbox(sandbox_backend, memory_mb=memory_limit_mb, **(sandbox_options or {}))
             if getattr(self.sandbox, "name", "") == "uidjail" and os.geteuid() == 0:
@@ -225,7 +229,7 @@ if HALO_AVAILABLE:
                 harden_paths(self.data_root, *(protect_paths or []))
             registry = NativeToolRegistry().register(NativeTool(
                 name=prompts.TOOL_NAME,
-                description=prompts.TOOL_DESCRIPTION,
+                description=prompts.TOOL_DESCRIPTION_STATEFUL if self.stateful_sandbox else prompts.TOOL_DESCRIPTION,
                 parameters=[ToolParameter("code", "string", prompts.CODE_PARAM_DESCRIPTION)],
                 handler=self._run_python,
             ))
@@ -262,7 +266,9 @@ if HALO_AVAILABLE:
             if session is None:
                 ctx = trajectory.info.get(CONTEXT_KEY) or {}
                 try:
-                    session = self.sandbox.open_session(load_task_files(ctx.get("files"), self.data_root))
+                    files = load_task_files(ctx.get("files"), self.data_root)
+                    session = (self.sandbox.open_session(files, stateful=True) if self.stateful_sandbox
+                               else self.sandbox.open_session(files))
                 except SandboxInfraError as exc:
                     raise HaloInfraError(str(exc)) from exc
                 self._sessions[eid] = session

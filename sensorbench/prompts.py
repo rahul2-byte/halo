@@ -8,6 +8,15 @@ TOOL_DESCRIPTION = (
     "4000 characters, a call is killed after 10 seconds, and there is no network access."
 )
 
+# Stateful-sandbox variant (env option / run_eval --stateful_sandbox); TOOL_DESCRIPTION above stays unchanged.
+TOOL_DESCRIPTION_STATEFUL = (
+    "Run Python code (pandas and numpy are available) in a persistent session whose working directory holds the "
+    "task's CSV files. Variables and imports persist between calls within this task, like a notebook. Files you "
+    "write there persist between calls. Use print() to see results. Output is truncated to "
+    "4000 characters, a call is killed after 10 seconds (the session then restarts and its variables are lost), "
+    "and there is no network access."
+)
+
 CODE_PARAM_DESCRIPTION = "Python source code to execute; read the CSV files by relative filename."
 
 SYSTEM_PROMPT = """You are a careful time-series data analyst. You answer questions about sensor, fleet and meter data stored in CSV files in your working directory.
