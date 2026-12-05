@@ -11,4 +11,4 @@ hf jobs run --detach --name "${NAME:-sb-bench}" --flavor rtx-pro-6000 --timeout 
   --secrets HF_TOKEN -e CODE_REPO="$CODE_REPO" -e HALO_TORCH_GATED_BACKWARD=0 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -v "$HERE:/jobs:ro" "$(flavor_image rtx-pro-6000)" -- \
-  bash /jobs/job_bootstrap.sh bash /jobs/bench_inner.sh
+  bash /jobs/job_bootstrap.sh bash /jobs/${INNER:-bench_inner.sh}

@@ -27,7 +27,7 @@ def make_inputs(B, T, H, K, V, device, dtype, seed=0):
     gate = -torch.rand(B, T, H, device=device, generator=g_).mul(0.05)
     g = gate.view(B, NT, 64, H).cumsum(2).reshape(B, T, H).float()  # chunk-local cumulative log-gate
     return dict(q=r(B, T, H, K), k=r(B, T, H, K), v=r(B, T, H, V), do=r(B, T, H, V),
-                h=r(B, NT, H, K, V), dh=r(B, NT, H, K, V), w=r(B, T, H, K), g=g.to(dtype), scale=K ** -0.5)
+                h=r(B, NT, H, K, V), dh=r(B, NT, H, K, V), w=r(B, T, H, K), dv=r(B, T, H, V), g=g.to(dtype), scale=K ** -0.5)
 
 
 def flatten(out):
@@ -50,9 +50,10 @@ def main():
     for case in CASES:
         for dtype in (torch.float32, torch.bfloat16):
             inp = make_inputs(**case, device="cuda", dtype=dtype)
+            # dv is an input: the reference returns dw only when dv is given (as fla's backward passes it).
             kw = dict(q=inp["q"], k=inp["k"], v=inp["v"], do=inp["do"], h=inp["h"], dh=inp["dh"], w=inp["w"],
-                      g=inp["g"], g_gamma=None, scale=inp["scale"], chunk_size=64)
-            ref = dict(flatten(chunk_bwd_dqkwg_torch(**{k: v for k, v in kw.items() if k != "g_gamma"})))
+                      dv=inp["dv"], g=inp["g"], g_gamma=None, scale=inp["scale"], chunk_size=64)
+            ref = dict(flatten(chunk_bwd_dqkwg_torch(**kw)))
             try:
                 tri = dict(flatten(fla_chunk_o.chunk_bwd_dqkwg(**kw)))
             except TypeError as exc:
