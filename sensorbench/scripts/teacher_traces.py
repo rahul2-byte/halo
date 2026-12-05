@@ -65,7 +65,18 @@ def load_env(path: Path) -> None:
 def msg_to_dict(msg) -> dict:
     calls = [{"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
              for tc in (getattr(msg, "tool_calls", None) or [])]
-    return {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
+    out = {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
+    # thinking models return their chain of thought separately (e.g. `reasoning_content`); keep it in its own
+    # `reasoning` field so a non-thinking student can ignore it, and a thinking student can learn from it
+    reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+    if reasoning:
+        out["reasoning"] = reasoning
+    return out
+
+
+def reasoning_tokens_of(usage) -> int:
+    d = getattr(usage, "completion_tokens_details", None)
+    return int(getattr(d, "reasoning_tokens", 0) or 0) if d is not None else 0
 
 
 class Budget:
@@ -150,6 +161,7 @@ def make_policy(client, args, budget: Budget, seed: int, usage: dict, router: Ro
                 budget.add(u, usd)
                 usage["prompt"] += tin
                 usage["completion"] += tout
+                usage["reasoning"] = usage.get("reasoning", 0) + reasoning_tokens_of(u)
                 router.ok()
                 return msg_to_dict(resp.choices[0].message)
             except BudgetExhausted:
@@ -243,7 +255,7 @@ def sft_row(item: dict, messages: list[dict], model: str, stateful: bool = False
 
 def run_item(item: dict, client, args, budget: Budget, sandbox, idx: int, router: Router | None = None,
              hint: str = "", path_index: int = 1) -> dict:
-    usage = {"prompt": 0, "completion": 0}
+    usage = {"prompt": 0, "completion": 0, "reasoning": 0}
     rec = {"id": item["id"], "template": item.get("template"), "family": item.get("family"), "tier": item.get("tier"),
            "model": args.model, "path_index": path_index, "status": None, "objective": 0.0, "n_tool_calls": 0, "accepted": False, "error": None}
     messages = None
@@ -266,7 +278,10 @@ def run_item(item: dict, client, args, budget: Budget, sandbox, idx: int, router
         if force_final and not completed:
             messages = list(messages) + [{"role": "user", "content": prompts.FORCE_FINAL_MESSAGE}]
             reply = base_policy(add_turn_reminders(messages, max_turns, True) if reminder else messages, None)
-            messages.append({"role": "assistant", "content": reply.get("content") or ""})
+            amsg = {"role": "assistant", "content": reply.get("content") or ""}
+            if reply.get("reasoning"):
+                amsg["reasoning"] = reply["reasoning"]
+            messages.append(amsg)
             completed, rec["forced_final"] = True, True
             objective = grade_final(messages[-1]["content"], item.get("answer"))
             stats = {**episode_stats(messages), "format_ok": bool(format_ok(messages[-1]["content"]))}
@@ -291,6 +306,7 @@ def run_item(item: dict, client, args, budget: Budget, sandbox, idx: int, router
         if getattr(exc, "status_code", None) in (401, 403):
             rec["status"] = "auth"
     rec["prompt_tokens"], rec["completion_tokens"] = usage["prompt"], usage["completion"]
+    rec["reasoning_tokens"] = usage.get("reasoning", 0)
     rec["messages"] = messages
     return rec
 

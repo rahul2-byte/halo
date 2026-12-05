@@ -178,7 +178,10 @@ def run_episode(
             calls = reply.get("tool_calls") or None
             if calls:
                 calls = calls[:MAX_TOOL_CALLS_PER_TURN]
-            messages.append({"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})})
+            amsg = {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
+            if reply.get("reasoning"):  # thinking teachers: chain of thought kept apart from the visible content
+                amsg["reasoning"] = reply["reasoning"]
+            messages.append(amsg)
             if not calls:
                 completed = True
                 break
@@ -195,7 +198,10 @@ def run_episode(
             # forced final: one extra user message, tools disabled, graded like any final reply
             messages.append({"role": "user", "content": prompts.FORCE_FINAL_MESSAGE})
             reply = dict(policy([dict(m) for m in messages], None))
-            messages.append({"role": "assistant", "content": reply.get("content") or ""})
+            amsg = {"role": "assistant", "content": reply.get("content") or ""}
+            if reply.get("reasoning"):
+                amsg["reasoning"] = reply["reasoning"]
+            messages.append(amsg)
             completed = True
     finally:
         if session is not None:

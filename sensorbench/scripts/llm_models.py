@@ -16,7 +16,11 @@ PRICES = {
     ("nebius", "deepseek-ai/DeepSeek-V4-Pro-0813"): (1.32, 3.96, 0.04),
     ("nebius", "deepseek-ai/DeepSeek-V4.1-Flash-1017"): (0.30, 1.20, 0.006),
     ("nebius", "moonshotai/Kimi-K3.1-Pro"): (2.0, 10.0, 0.20),
+    ("nebius", "zai-org/GLM-5.3-Flash"): (0.15, 0.50, 0.03),
+    ("nebius", "zai-org/GLM-5.3"): (1.40, 4.40, 0.26),
     ("nebius", "zai-org/GLM-5.4"): (1.40, 4.40, 0.26),
+    ("baseten", "deepseek-ai/DeepSeek-V4-Pro-0813"): (1.32, 3.96, 0.132),
+    ("baseten", "zai-org/GLM-5.3-Flash"): (0.15, 0.50, 0.03),
     ("openrouter", "openai/gpt-6.2-sol"): (2.0, 10.0, None),
     # conservative list prices: real Mistral prices are lower, so tracked spend is an upper bound
     ("mistral", "mistral-large-latest"): (2.0, 6.0, None),
