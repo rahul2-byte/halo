@@ -261,3 +261,44 @@ def test_diff_report(tmp_path):
     s = res["sources"]["GLM-5.3-Flash (new, all samples)"]
     assert s["reasoning_present"] and s["mean_reasoning_tokens_per_turn"] > 0 and s["n_traces"] == 2
     assert res["sources"]["old C (self-distill)"]["reasoning_present"] is False
+
+
+def test_subsample_keeps_every_template_and_the_fraction():
+    rows = [{"id": f"t{t}-{i}", "template": f"tpl.{t}"} for t in range(5) for i in range(40)]
+    rows += [{"id": "lone", "template": "tpl.rare"}]
+    sub = gt.subsample_items(rows, 0.25, seed=3)
+    kept = [r["id"] for r in sub]
+    assert {r["template"] for r in sub} == {r["template"] for r in rows}
+    assert sum(1 for r in sub if r["template"] == "tpl.0") == 10
+    assert "lone" in kept
+    assert kept == [r["id"] for r in rows if r["id"] in set(kept)]  # input order kept
+    assert gt.subsample_items(rows, 0.25, seed=3) == sub
+    assert gt.subsample_items(rows, 0.25, seed=4) != sub
+
+
+def test_select_gold_order_is_tokens_then_calls_and_reasoning_caps(tmp_path):
+    ip = tmp_path / "items.jsonl"
+    ip.write_text(json.dumps(item("a-easy-000001")) + "\n")
+    CODE_A = "import pandas as pd\nprint(pd.read_csv('readings.csv').groupby('a').size())"
+    CODE_B = "import pandas as pd\nprint(pd.read_csv('readings.csv').temp.mean())"
+    att = [
+        # fewest completion tokens wins although it uses 2 calls (tokens come before tool calls)
+        attempt("a-easy-000001", model="glm", n_tool_calls=2, completion_tokens=100, reasoning_tokens=100,
+                messages=msgs(code=CODE_B, tool_out="3.0")),
+        attempt("a-easy-000001", model="glm", n_tool_calls=1, completion_tokens=300, reasoning_tokens=100,
+                messages=msgs(code=CODE_A, tool_out="3")),
+        # total reasoning above 6000 -> dropped
+        attempt("a-easy-000001", model="glm", n_tool_calls=1, completion_tokens=50, reasoning_tokens=7000,
+                messages=msgs(code=CODE_A, tool_out="3", reasoning="x" * 40)),
+        # one turn with 4000 reasoning tokens (total fine) -> dropped by the per-turn cap
+        attempt("a-easy-000001", model="glm", n_tool_calls=1, completion_tokens=60, reasoning_tokens=4000,
+                messages=msgs(code=CODE_B, tool_out="3", reasoning="y" * 40)),
+    ]
+    ap = tmp_path / "attempts.jsonl"
+    ap.write_text("".join(json.dumps(r) + "\n" for r in att))
+    rep = gt.select([ap], [ip], tmp_path / "out.jsonl", tmp_path / "rep.json", max_paths=2)
+    rows = gt.read_jsonl(tmp_path / "out.jsonl")
+    assert [r["path_index"] for r in rows] == [1, 2]
+    assert rows[0]["prompt"][2]["tool_calls"] is not None
+    assert len(rows) == 2 and rep["drops"]["reasoning_total"] == 1 and rep["drops"]["reasoning_turn"] == 1
+    assert rep["kept_stats"]["mean_tool_calls"] == 1.5  # kept: the 2-call trace (fewest tokens) and the 1-call trace

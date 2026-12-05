@@ -283,6 +283,8 @@ def mix(old: Path, new: Path | None, selfdistill: Path | None, out: Path, exclud
 # ---------------------------------------------------------------- final
 
 FINAL_SOURCES = {  # name -> (default path, is_real); order = per-item priority when an item has traces in several sources
+    "glm": ("data/glm_traces/sft_traces.jsonl", False),
+    "new_types": ("data/new_types/sft_traces.jsonl", False),
     "teacher_v3": ("data/sensorbench_v3/teacher_out/sft_traces.jsonl", False),
     "teacher_batch2": ("data/sensorbench_v2/teacher_out/sft_traces.jsonl", False),
     "teacher_old": ("data/sensorbench_v2/sft/old_converted.jsonl", False),

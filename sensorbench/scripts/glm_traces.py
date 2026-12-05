@@ -5,6 +5,7 @@
                         fresh selfteach2 items. Writes one items jsonl per source data root under --out/items plus a
                         manifest. The training-leak guard is applied here as a HARD ERROR (held-out templates, eval/
                         unseen/eval_real ids, eval seed floor) - the same guard build_sft_mix.py `final` enforces.
+  subsample             keep a seeded, template-stratified share of each items group (spend-cap sizing)
   prepare-selfteach2    untar the selfteach2 shards into a data root whose files/ holds every item CSV.
   select                read the teacher_attempts.jsonl files of the teacher runs: keep only traces graded correct by
                         the sandbox grader whose FINAL_ANSWER passes check_answer_grounding, up to --max-paths DISTINCT
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import tarfile
 from collections import Counter, defaultdict
@@ -167,6 +169,37 @@ def build_items(out_dir: Path, final_mix: Path, selfteach2_items: Path, max_tota
     return man
 
 
+def subsample_items(rows: list[dict], fraction: float, seed: int = 0) -> list[dict]:
+    """Keep round(fraction * n) items of each template (at least one per template), chosen with a seeded RNG;
+    rows come back in their input order. Used when the full item set exceeds the teacher spend cap."""
+    by_template: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_template[str(r.get("template"))].append(r)
+    rng = random.Random(seed)
+    keep: set[str] = set()
+    for t in sorted(by_template):
+        group = by_template[t]
+        k = min(len(group), max(1, round(fraction * len(group))))
+        keep.update(str(r["id"]) for r in rng.sample(group, k))
+    return [r for r in rows if str(r["id"]) in keep]
+
+
+def subsample(items_dir: Path, out_dir: Path, fraction: float, seed: int = 0) -> dict:
+    """Write out_dir/<group>.jsonl for every group in items_dir, each stratified by template."""
+    out_dir = Path(out_dir)
+    counts = {}
+    for g in GROUPS:
+        src = Path(items_dir) / f"{g}.jsonl"
+        rows = read_jsonl(src)
+        sub = subsample_items(rows, fraction, seed)
+        write_jsonl(out_dir / f"{g}.jsonl", sub)
+        counts[g] = {"total": len(rows), "sampled": len(sub)}
+    man = {"fraction": fraction, "seed": seed, "groups": counts,
+           "sampled_total": sum(c["sampled"] for c in counts.values())}
+    (out_dir / "subsample_manifest.json").write_text(json.dumps(man, indent=1))
+    return man
+
+
 def prepare_selfteach2(out_root: Path, shards_dir: Path, items: Path) -> dict:
     """Untar every shard into out_root (shards carry files/train/... and files/train_real/...); verify every item's
     files resolve under out_root/files. Returns a small summary."""
@@ -203,10 +236,24 @@ def is_forced_final(rec: dict) -> bool:
     return any(m.get("role") == "user" and m.get("content") == prompts.FORCE_FINAL_MESSAGE for m in msgs[1:])
 
 
+def turn_reasoning_max(rec: dict) -> float:
+    """Largest single-turn reasoning in tokens. The API reports reasoning tokens per episode only, so each turn gets
+    its share of the episode total in proportion to its reasoning text length (an estimate, not a per-call count)."""
+    turns = [len(m.get("reasoning") or "") for m in rec.get("messages") or [] if m.get("role") == "assistant"]
+    total_chars = sum(turns)
+    if not total_chars:
+        return 0.0
+    total_tok = int(rec.get("reasoning_tokens") or 0)
+    return max(total_tok * c / total_chars for c in turns)
+
+
 def select(attempt_paths: list[Path], item_paths: list[Path], out_path: Path, report_path: Path,
-           max_paths: int = 2, stateful: bool = True, sci_libs: bool = True) -> dict:
-    """Keep up to max_paths DISTINCT correct+grounded traces per item (fewest tool calls, then fewest tokens) and
-    write them in build_sft_mix ROW_KEYS schema (+path_index). Returns the selection report."""
+           max_paths: int = 2, stateful: bool = True, sci_libs: bool = True,
+           max_turn_reasoning: int = 2000, max_total_reasoning: int = 6000) -> dict:
+    """Keep up to max_paths DISTINCT correct+grounded traces per item, fewest completion tokens (reasoning + visible,
+    all turns), then fewest tool calls, then fewest code errors. Drops a trace whose total reasoning exceeds
+    max_total_reasoning or whose estimated per-turn reasoning exceeds max_turn_reasoning. Writes build_sft_mix
+    ROW_KEYS rows (+path_index) and returns the selection report."""
     items_by_id: dict[str, dict] = {}
     for p in item_paths:
         for r in read_jsonl(p):
@@ -238,14 +285,20 @@ def select(attempt_paths: list[Path], item_paths: list[Path], out_path: Path, re
         cand = dict(rec)
         cand["row"] = row
         cand["fp"] = tt.messages_fingerprint(rec["messages"])
-        cand["tokens"] = int(rec.get("prompt_tokens") or 0) + int(rec.get("completion_tokens") or 0)
+        if int(rec.get("reasoning_tokens") or 0) > max_total_reasoning:
+            drops["reasoning_total"] += 1
+            continue
+        if turn_reasoning_max(rec) > max_turn_reasoning:
+            drops["reasoning_turn"] += 1
+            continue
+        cand["tokens"] = int(rec.get("completion_tokens") or 0)
         cand["n_errors"] = episode_stats(rec["messages"])["n_errors"]
         per_item[i].append(cand)
 
     kept: list[tuple[str, dict, dict]] = []
     for i, cands in per_item.items():
         # gold standard: fewest tool calls, then fewest code errors, then fewest tokens
-        cands.sort(key=lambda c: (int(c.get("n_tool_calls") or 0), int(c.get("n_errors") or 0), c["tokens"]))
+        cands.sort(key=lambda c: (c["tokens"], int(c.get("n_tool_calls") or 0), int(c.get("n_errors") or 0)))
         chosen: list[dict] = []
         for c in cands:
             if len(chosen) >= max_paths:
@@ -569,6 +622,11 @@ def main(argv=None) -> dict:
     b.add_argument("--selfteach2-items", default=str(ROOT / DEFAULT_SELFTEACH2_ITEMS))
     b.add_argument("--max-total", type=int, default=5000, help="cap for (a)+(b); (a) is sampled stratified by template to fit")
     b.add_argument("--seed", type=int, default=0)
+    sb = sub.add_parser("subsample")
+    sb.add_argument("--items-dir", default=str(ROOT / "data" / "glm_traces" / "items"))
+    sb.add_argument("--out", default=str(ROOT / "data" / "glm_traces" / "items_sample"))
+    sb.add_argument("--fraction", type=float, required=True, help="share of each template kept, per group")
+    sb.add_argument("--seed", type=int, default=0)
     p = sub.add_parser("prepare-selfteach2")
     p.add_argument("--out", default=str(ROOT / "data" / "glm_traces" / "selfteach2_root"))
     p.add_argument("--shards", default=str(ROOT / DEFAULT_SELFTEACH2_SHARDS))
@@ -593,7 +651,9 @@ def main(argv=None) -> dict:
     d.add_argument("--max-turns", type=int, default=16)
     d.add_argument("--examples", type=int, default=3)
     args = ap.parse_args(argv)
-    if args.cmd == "build-items":
+    if args.cmd == "subsample":
+        res = subsample(Path(args.items_dir), Path(args.out), args.fraction, args.seed)
+    elif args.cmd == "build-items":
         res = build_items(Path(args.out), Path(args.final_mix), Path(args.selfteach2_items), args.max_total, args.seed)
     elif args.cmd == "prepare-selfteach2":
         res = prepare_selfteach2(Path(args.out), Path(args.shards), Path(args.items))
