@@ -49,12 +49,13 @@ class FakeEvents:
     """Answers like the real API: rate-limits events past `cap` per call, the first `fail_calls` calls entirely."""
 
     def __init__(self, cap=10, fail_calls=0, always_fail=False, flag_from=None):
-        self.calls, self.cap, self.fail_calls, self.always_fail = [], cap, fail_calls, always_fail
+        self.calls, self.kws, self.cap, self.fail_calls, self.always_fail = [], [], cap, fail_calls, always_fail
         self.flag_from = flag_from  # event index from which verdicts come back flagged
 
     async def check_many(self, events, **kw):
         n = len(self.calls)
         self.calls.append([e.event_id for e in events])
+        self.kws.append(kw)
         out = []
         for k, e in enumerate(events):
             i = int(e.event_id[1:])
@@ -225,25 +226,48 @@ def test_resume_skips_done_ids(tmp_path):
 
 # ---- whole-trace mode ------------------------------------------------------------------------------------------------
 
-def test_resolve_max_batch_whole_trace_uses_the_api_cap_and_env_default():
-    assert wa.resolve_max_batch(True, None) == HARD_MAX_EVENTS_PER_REQUEST == 50
-    assert wa.resolve_max_batch(False, None) == max_batch_size() == 40  # 80% of the 50/request cap
-    assert wa.resolve_max_batch(False, 7) == 7  # explicit --max-batch wins
-    assert wa.resolve_max_batch(True, 99) == 50  # clamped to the API cap
-    assert wa.resolve_max_batch(False, 0) == 1
+def test_resolve_max_batch_uses_the_window_safe_default_and_clamps_explicit_values():
+    assert wa.resolve_max_batch(None) == max_batch_size() == 8  # min(8, the 10/s window limit)
+    assert wa.resolve_max_batch(7) == 7  # explicit --max-batch wins
+    assert wa.resolve_max_batch(99) == HARD_MAX_EVENTS_PER_REQUEST == 50  # clamped to the API cap
+    assert wa.resolve_max_batch(0) == 1
 
 
 def test_resolve_max_batch_reads_wc_max_batch_env(monkeypatch):
     monkeypatch.setenv("WC_MAX_BATCH", "27")
-    assert wa.resolve_max_batch(False, None) == 27
-    assert wa.resolve_max_batch(True, None) == 50  # whole-trace still uses the cap, not the env
+    assert wa.resolve_max_batch(None) == 27
 
 
-def test_whole_trace_sends_the_full_trace_in_one_request():
+def test_short_trace_goes_in_one_request_under_the_window_limit():
     fe = FakeEvents(cap=10_000)  # no per-call rate limiting: only the client's max batch shapes the calls
-    paced, _ = make_paced(fe, max_events_per_request=wa.resolve_max_batch(True, None))
-    verdict, dicts, scored = run_check(paced, ROW)
-    assert fe.calls == [[f"e{i}" for i in range(6)]]  # ONE request for the whole 6-event trace
+    paced, _ = make_paced(fe, max_events_per_request=wa.resolve_max_batch(None))  # 8
+    verdict, dicts, scored = run_check(paced, ROW)  # 6 events <= 8: ONE request, within one 10/s window
+    assert fe.calls == [[f"e{i}" for i in range(6)]]
+    assert verdict["scored"] is True and verdict["any_flagged"] is False
+
+
+def _long_row(extra_pairs=2):
+    """ROW plus `extra_pairs` assistant/tool exchanges -> 6 + 3*extra_pairs events."""
+    prompt = list(ROW["prompt"])
+    for i in range(extra_pairs):
+        prompt.append({"role": "assistant", "content": f"step {i}",
+                       "tool_calls": [{"id": f"c{i + 2}", "type": "function",
+                                       "function": {"name": "run_python", "arguments": "{\"code\": \"print(1)\"}"}}]})
+        prompt.append({"role": "tool", "tool_call_id": f"c{i + 2}", "name": "run_python", "content": "1\n"})
+    return {**ROW, "id": "fl-long-000001", "prompt": prompt}
+
+
+def test_whole_trace_sends_a_long_trace_as_consecutive_le8_requests_in_one_session():
+    # context is session-based (docs + runs/wc_ratelimit_2.md), so consecutive <=8-event requests with the
+    # same external_session_id give the judge the whole trace while no request exceeds one 10/s window
+    fe = FakeEvents(cap=10_000)
+    paced, _ = make_paced(fe, max_events_per_request=wa.resolve_max_batch(None))  # 8
+    row = _long_row(2)
+    assert wa.count_events(row) == 12
+    verdict, dicts, scored = run_check(paced, row)
+    assert [len(c) for c in fe.calls] == [8, 4]  # consecutive requests, each within one window
+    assert [c for c in fe.calls] == [[f"e{i}" for i in range(8)], [f"e{i}" for i in range(8, 12)]]  # in order
+    assert len({kw.get("external_session_id") for kw in fe.kws}) == 1  # ONE session: the judge sees all of it
     assert verdict["scored"] is True and verdict["any_flagged"] is False
 
 
@@ -251,5 +275,5 @@ def test_chunked_mode_splits_long_traces_at_the_max_batch():
     fe = FakeEvents(cap=10_000)
     paced, _ = make_paced(fe, max_events_per_request=4)  # the old chunked behaviour
     verdict, dicts, scored = run_check(paced, ROW)
-    assert [len(c) for c in fe.calls] == [4, 2]  # two requests: the judge never sees the trace in one batch
+    assert [len(c) for c in fe.calls] == [4, 2]  # two requests: each within one window, same session
     assert verdict["scored"] is True

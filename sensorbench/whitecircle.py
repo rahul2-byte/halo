@@ -4,15 +4,17 @@ Halo's WhiteCircleScorer applies no request-rate limit of its own. Measured on 2
 (runs/wc_ratelimit_2.md, raw headers + batch probes): the White Circle project limit is **10 events per
 second** (raised from the promotional 5/s; https://whitecircle.com/docs/latest/events/rate-limits), the window
 is one clock-aligned second with no burst and no carry-over, and at most **50 events per request** (51 is an
-HTTP 400). Every event of a batch counts as one check - also the ones rejected over the limit - and the limit is
-SHARED by all API keys and environments of the project: a training run and the wc_audit script running at the
-same time split the 10/s (e.g. ``WC_EVENTS_PER_SECOND=4`` each). Over the limit on POST /api/events is still
-HTTP 200 - the over-limit events come back with status ``failed`` (rate-limit note) - and only those are worth
-resending, in a later second (resending a whole batch re-checks and re-bills the completed events).
+HTTP 400). The limit is SHARED by all API keys and environments of the project: a training run and the
+wc_audit script running at the same time split the 10/s (e.g. ``WC_EVENTS_PER_SECOND=4`` each). Over the limit
+on POST /api/events is still HTTP 200 - the over-limit events come back with status ``failed`` (rate-limit
+note); they still count toward their second (so they are worth resending only in a later second) but are NOT
+billed as checks (measured 2026-12-05 via ``GET /api/usage``: a 20-event batch -> 10 verdicts + 10 failed,
+usage-count delta exactly +10; resending a whole batch WOULD re-check and re-bill the completed events).
 
 ``PacedClient`` wraps the SDK's ``events.check_many`` so that
-  * a request carries at most ``max_events_per_request`` events (default 40 = 80% of the 50/request API cap,
-    clamped to [1, 50] - 50 is the hard per-request ceiling),
+  * a request carries at most ``max_events_per_request`` events (default 8 = ``min(8, MEASURED_EVENTS_PER_S)``:
+    a request never carries more events than one 10/s window allows, so no event of it is ever rate-limited by
+    design; clamped to [1, 50] - 50 is the hard per-request API ceiling),
   * a node-wide pacer keeps the sustained rate at or below ``events_per_second`` (default 8 = 80% of the measured
     10/s, so there is headroom for network jitter across clock-aligned windows) counting every event actually
     sent, summed over every process: Halo scores inside each of its EnvironmentActor processes (64 per rank on
@@ -32,10 +34,15 @@ resending, in a later second (resending a whole batch re-checks and re-bills the
   * whatever is still not a verdict after the retries is returned as it is, so Halo's scorer raises "no verdict"
     and the episode gets ``on_error`` (never a pass).
 
-Both limits are configurable through the environment, with defaults at 80% of the measured limits:
-``WC_EVENTS_PER_SECOND`` (pacer rate, default 8; the legacy ``SENSORBENCH_WC_EVENTS_PER_S`` is still honoured)
-and ``WC_MAX_BATCH`` (events per request, default 40). Set ``WC_MAX_BATCH=50`` to send every trace that fits
-the API cap in ONE request (the wc_audit ``--whole-trace`` mode does this).
+Both limits are configurable through the environment: ``WC_EVENTS_PER_SECOND`` (pacer rate, default 8 = 80% of
+the measured 10/s; the legacy ``SENSORBENCH_WC_EVENTS_PER_S`` is still honoured) and ``WC_MAX_BATCH`` (events per
+request, default 8 = ``min(8, 10/s window limit)``). A batch larger than one window (e.g. ``WC_MAX_BATCH=40``)
+gets its events past the limit back ``failed`` and resent - those rejected events still count toward their
+second (they are NOT billed as checks, measured via ``GET /api/usage`` on 2026-12-05: a 20-event batch produced
+10 verdicts and a usage-count delta of exactly +10) but they burn rate budget, so the default keeps every
+request within one window. The wc_audit ``--whole-trace`` mode sends a trace as consecutive requests of at most
+``WC_MAX_BATCH`` events in ONE ``external_session_id`` - the judge's context is session-based
+(https://whitecircle.com/docs/latest/events/context), so it still sees the whole trace.
 
 ``install()`` swaps the scorer class Halo uses for the ``whitecircle`` reward term; ``sensorbench.env`` calls it.
 The pacer is per node: with scoring on N nodes set ``WC_EVENTS_PER_SECOND`` to 8/N - and remember the account
@@ -59,7 +66,10 @@ from types import SimpleNamespace
 MEASURED_EVENTS_PER_S = 10
 MEASURED_MAX_EVENTS_PER_REQUEST = 50
 DEFAULT_EVENTS_PER_S = 0.8 * MEASURED_EVENTS_PER_S  # 8.0: headroom under the 10/s limit
-DEFAULT_MAX_EVENTS_PER_REQUEST = int(0.8 * MEASURED_MAX_EVENTS_PER_REQUEST)  # 40
+# A request must never carry more events than one rate-limit window allows, else the events past the limit
+# come back `failed` and need a resend (they are not billed, but they still count toward their second).
+# min(8, window limit) also leaves headroom for other processes sharing the project's 10/s.
+DEFAULT_MAX_EVENTS_PER_REQUEST = min(8, MEASURED_EVENTS_PER_S)  # 8
 HARD_MAX_EVENTS_PER_REQUEST = MEASURED_MAX_EVENTS_PER_REQUEST  # 51 events -> HTTP 400
 DEFAULT_RETRIES = 6
 MAX_QUEUE_S = 600.0  # a slot further ahead than this in the shared file is stale or corrupt, not a real queue
@@ -87,7 +97,8 @@ def events_per_second() -> float:
 
 
 def max_batch_size() -> int:
-    """Events per request: ``WC_MAX_BATCH``, else the default at 80% of the measured 50/request API cap."""
+    """Events per request: ``WC_MAX_BATCH``, else the default ``min(8, the 10/s window limit)`` = 8, so one
+    request alone can never be rate-limited (the 50/request API ceiling stays the hard clamp)."""
     value = _env_float("WC_MAX_BATCH")
     if value is not None and value > 0:
         return int(value)
@@ -211,6 +222,10 @@ class _Events:
             # Window exhausted: nothing more may be sent until the reset (always 1 s for the events limit).
             self._pacer.penalize(getattr(rl, "reset", None) or 1.0)
         limit = getattr(rl, "limit", None)
+        if limit is not None:
+            # A request larger than one window can never be fully checked: shrink the chunk size to the
+            # reported limit (e.g. a promotional 5/s project), so no event is rate-limited by design.
+            self._max = min(self._max, max(1, int(limit)))
         if limit is not None and limit < self._configured_rate:
             new_rate = limit * 0.8
             if new_rate < self._pacer.rate:

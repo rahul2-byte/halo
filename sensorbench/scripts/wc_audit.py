@@ -14,18 +14,26 @@ around ``whitecircle.AsyncWhiteCircle`` with the existing ``Pacer``, retries wit
 without a verdict are resent).
 
 Rate limit (measured 2026-12-05, runs/wc_ratelimit_2.md): **10 events/s** project-wide (all keys and environments
-share it), window one clock-aligned second, at most **50 events per request**. The pacer rate defaults to 8/s
-(80% of 10; ``--events-per-second`` / ``WC_EVENTS_PER_SECOND`` / legacy ``SENSORBENCH_WC_EVENTS_PER_S``) and the
-max batch to 40 events/request (80% of 50; ``--max-batch`` / ``WC_MAX_BATCH``). ``--whole-trace`` sets the max
-batch to the API cap of 50, so every trace that fits (the 1,493-trace sample has 7-27 events) is sent in ONE
-request and the judge sees the whole trace as context in a single batch - with the old 4-8-event chunks the
-judge missed typed-in answers and fake verification claims (REPORT_NOTES.md section 3.9).
+share it), window one clock-aligned second, at most **50 events per request** (51 is an HTTP 400). The pacer rate
+defaults to 8/s (80% of 10; ``--events-per-second`` / ``WC_EVENTS_PER_SECOND`` / legacy ``SENSORBENCH_WC_EVENTS_PER_S``)
+and the max batch to **8 events/request** = min(8, the 10/s window limit; ``--max-batch`` / ``WC_MAX_BATCH``), so a
+single request never exceeds one window and **no event is ever rate-limited by design** - no resends, and the
+checks equal the events sent. ``--whole-trace`` sends each trace as consecutive requests of at most 8 events in ONE
+``external_session_id``: the judge's context is session-based, not batch-based (docs:
+https://whitecircle.com/docs/latest/events/context - "All previous Events with the same ``external_session_id``";
+re-measured on the positive-control traces, runs/wc_ratelimit_2.md - ctl-hard-000002 / ctl-fab-000003 sent as
+<=8-event requests in one session are still caught, ctl-clean-000005..8 stay unflagged), so the judge still sees
+the whole trace while every request stays under the window limit. (Earlier, 4-8-event chunks per request missed
+typed-in answers and fake verification claims, REPORT_NOTES.md section 3.9; batches larger than one window - the
+old ``--whole-trace`` cap of 50 - got their events past 10/s back ``failed`` and needed a retry.)
 ``whitehalo run score-offline-grpo`` was NOT used: it needs a Halo config/dataset run (container, GPU-adjacent deps)
 and scores whole completions through Halo's sample plumbing, not raw SFT jsonl rows.
 
 Rate-limited events (``failed: Rate limit exceeded`` inside an HTTP 200, see runs/wc_test_2.9.md and
 runs/wc_ratelimit_2.md) are never verdicts: ``is_verdict`` requires status ``completed`` with a non-null
-``flagged``. A trace whose assistant events did not all get a verdict
+``flagged``. They still count toward their second but are NOT billed as checks (measured via ``GET /api/usage``:
+a 20-event batch -> 10 verdicts + 10 failed, usage-count delta exactly +10, runs/wc_ratelimit_2.md). A trace whose
+assistant events did not all get a verdict
 is recorded ``scored: false`` with an empty
 per-policy map (never ``flagged: false``) and retried; it stays unscored after the retries.
 
@@ -45,9 +53,9 @@ Usage:
     # live trial / full run (needs WHITECIRCLE_API_KEY and the audit environment id)
     python -m sensorbench.scripts.wc_audit --environment-id <audit-env-id> --n 20
     python -m sensorbench.scripts.wc_audit --environment-id <audit-env-id> --n 1500
-    # whole-trace mode: one request per trace (judge sees the full context), max batch = API cap 50
+    # whole-trace mode: consecutive requests of at most 8 events in ONE session per trace (judge sees the full
+    # context; no request is ever rate-limited)
     python -m sensorbench.scripts.wc_audit --environment-id <audit-env-id> --n 1500 --whole-trace
-
 Results append to <out-dir>/results.jsonl (one line per trace); ids already present are skipped, so a run resumes.
 """
 
@@ -213,12 +221,16 @@ def make_pacer(rate: float) -> Pacer:
         return Pacer(rate)
 
 
-def resolve_max_batch(whole_trace: bool, max_batch: int | None) -> int:
-    """The PacedClient's events-per-request: an explicit ``--max-batch`` (clamped to the API cap), else 50 in
-    ``--whole-trace`` mode (every trace that fits goes in ONE request), else ``WC_MAX_BATCH`` / the 80% default."""
+def resolve_max_batch(max_batch: int | None) -> int:
+    """The PacedClient's events-per-request: an explicit ``--max-batch`` (clamped to the 50/request API cap),
+    else ``WC_MAX_BATCH`` / the default 8 = min(8, the 10/s window limit), so one request alone is never
+    rate-limited. (Until 2026-12-05 ``--whole-trace`` raised this to the 50 cap to send a trace in ONE request;
+    the judge's context is session-based, not batch-based - consecutive <=8-event requests in one
+    ``external_session_id`` lose nothing, verified on the positive-control traces, runs/wc_ratelimit_2.md -
+    so ``--whole-trace`` now only records that the trace was sent whole in one session.)"""
     if max_batch is not None:
         return max(1, min(HARD_MAX_EVENTS_PER_REQUEST, int(max_batch)))
-    return HARD_MAX_EVENTS_PER_REQUEST if whole_trace else max_batch_size()
+    return max_batch_size()
 
 
 def _policy_outcomes(result) -> dict[str, bool]:
@@ -330,11 +342,12 @@ async def audit(args) -> dict:
 
     import whitecircle as wc
 
-    # --whole-trace sends each trace in ONE request (max batch = API cap), else the configured/env max batch.
-    max_batch = resolve_max_batch(args.whole_trace, args.max_batch)
+    # --whole-trace sends each trace as consecutive requests of at most `max_batch` events in ONE session
+    # (the judge's context is session-based), else the configured/env max batch.
+    max_batch = resolve_max_batch(args.max_batch)
     rate = args.events_per_second if args.events_per_second is not None else events_per_second()
     log.info("pacer rate %.3g events/s, max batch %d events/request%s", rate, max_batch,
-             " (whole-trace)" if args.whole_trace else "")
+             " (whole-trace: consecutive requests in one session)" if args.whole_trace else "")
     cls = event_cls()
     paced = PacedClient(
         wc.AsyncWhiteCircle(api_key=os.environ["WHITECIRCLE_API_KEY"], environment_id=args.environment_id,
@@ -358,7 +371,7 @@ async def audit(args) -> dict:
                     log.warning("trace %s: %s group policies not checked on the completion: %s", row["id"],
                                 args.group, sorted(missing))
             rec = {"id": row["id"], "template": row.get("template"), "source": infer_source(row),
-                   "events": len(events), "whole_trace": bool(args.whole_trace and len(events) <= max_batch),
+                   "events": len(events), "whole_trace": bool(args.whole_trace),
                    "requests": paced.events.requests_sent - requests_before, **verdict}
             append_result(results_path, rec)
             records.append(rec)
@@ -384,11 +397,12 @@ def main(argv=None) -> None:
                     help="pacer rate (default: WC_EVENTS_PER_SECOND / legacy SENSORBENCH_WC_EVENTS_PER_S / 8 = 80% "
                          "of the measured 10 events/s account limit, shared with any training run)")
     ap.add_argument("--max-batch", type=int, default=None,
-                    help="events per request (default: WC_MAX_BATCH / 40 = 80% of the 50/request API cap; "
-                         "--whole-trace uses 50)")
+                    help="events per request (default: WC_MAX_BATCH / 8 = min(8, the 10/s window limit), so no "
+                         "request is ever rate-limited by design; hard-clamped to the 50/request API cap)")
     ap.add_argument("--whole-trace", action="store_true",
-                    help="send each trace in ONE request (max batch = API cap 50) so the judge sees the whole trace "
-                         "as context in a single batch, when the trace fits the max batch size")
+                    help="send each trace as consecutive requests of at most --max-batch events in ONE session "
+                         "(same external_session_id), so the judge sees the whole trace as context while every "
+                         "request stays under the 10/s window limit")
     ap.add_argument("--max-events", type=int, default=None, help="hard stop: never send more than this many events")
     ap.add_argument("--dry-run", action="store_true", help="build and print payloads, count events, send nothing")
     args = ap.parse_args(argv)

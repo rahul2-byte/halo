@@ -74,17 +74,18 @@ def run(c, n):
     return asyncio.run(c.events.check_many([ev(i) for i in range(n)], external_session_id="s"))
 
 
-def test_defaults_are_80_percent_of_the_measured_limits():
+def test_defaults_stay_under_the_measured_limits():
     # measured 2026-12-05 (runs/wc_ratelimit_2.md): 10 events/s project-wide, <=50 events per request
     assert MEASURED_EVENTS_PER_S == 10
     assert MEASURED_MAX_EVENTS_PER_REQUEST == 50
     assert DEFAULT_EVENTS_PER_S == 0.8 * MEASURED_EVENTS_PER_S == 8.0  # headroom under the 10/s limit
-    assert DEFAULT_MAX_EVENTS_PER_REQUEST == int(0.8 * MEASURED_MAX_EVENTS_PER_REQUEST) == 40
+    # one request never carries more than one 10/s window, so it is never rate-limited by design
+    assert DEFAULT_MAX_EVENTS_PER_REQUEST == min(8, MEASURED_EVENTS_PER_S) == 8
     assert HARD_MAX_EVENTS_PER_REQUEST == 50  # 51 events per request is an HTTP 400
 
 
 def test_limits_are_configurable_via_env_vars(monkeypatch):
-    assert events_per_second() == 8.0 and max_batch_size() == 40
+    assert events_per_second() == 8.0 and max_batch_size() == 8
     monkeypatch.setenv("WC_EVENTS_PER_SECOND", "3.5")
     monkeypatch.setenv("WC_MAX_BATCH", "17")
     assert events_per_second() == 3.5 and max_batch_size() == 17
@@ -95,14 +96,14 @@ def test_limits_are_configurable_via_env_vars(monkeypatch):
     monkeypatch.setenv("WC_EVENTS_PER_SECOND", "not-a-number")  # invalid values fall back ...
     monkeypatch.delenv("SENSORBENCH_WC_EVENTS_PER_S")
     monkeypatch.setenv("WC_MAX_BATCH", "0")
-    assert events_per_second() == 8.0 and max_batch_size() == 40  # ... to the 80% defaults
+    assert events_per_second() == 8.0 and max_batch_size() == 8  # ... to the safe defaults
 
 
-def test_chunks_are_at_most_40_events_by_default_and_all_get_verdicts():
+def test_chunks_are_at_most_8_events_by_default_and_all_get_verdicts():
     fe = FakeEvents(cap=10_000)  # no per-call cap: only the client chunking shapes the calls
     c, _ = make(fe)
     r = run(c, 45)
-    assert [len(x) for x in fe.calls] == [40, 5]
+    assert [len(x) for x in fe.calls] == [8, 8, 8, 8, 8, 5]  # each request within one 10/s window
     assert [x.event_id for x in r.results] == [f"e{i}" for i in range(45)]
     assert all(is_verdict(x) for x in r.results)
 
@@ -110,8 +111,8 @@ def test_chunks_are_at_most_40_events_by_default_and_all_get_verdicts():
 def test_pacer_spaces_events_at_4_per_second():
     fe = FakeEvents(cap=10_000)
     c, slept = make(fe)
-    run(c, 45)  # chunks of 40 and 5 events at 4/s: the 2nd chunk waits 40/4 = 10 s from t=0
-    assert slept == [10.0]
+    run(c, 17)  # chunks of 8, 8 and 1 events at 4/s: each chunk waits for the previous chunk's slots
+    assert slept == [2.0, 4.0]  # 8/4 s after the first chunk, then 8/4 s more
 
 
 def test_rate_limited_chunk_is_retried_with_backoff_then_passes():
@@ -222,13 +223,23 @@ def test_rate_limit_limit_lowers_a_shared_pacer_rate(tmp_path):
     assert pacer.rate == 4.0  # SharedPacer just updates its own rate attribute
 
 
+def test_reported_events_limit_shrinks_the_chunk_size_to_one_window():
+    # a promotional 5/s project: after the first answer reports limit=5, requests must not carry more than
+    # 5 events, else they come back failed (the first call is already chunked at the configured 8)
+    fe = with_rate_limit(FakeEvents(cap=10_000), limit=5)
+    c, _ = make(fe)  # default max batch is 8
+    run(c, 8)  # first call: one chunk of 8, the batch reports limit=5
+    run(c, 12)
+    assert [len(x) for x in fe.calls] == [8, 5, 5, 2]  # later chunks clamped to the reported 5/s window
+
+
 def test_missing_rate_limit_attribute_sdk_0_1_0_is_ignored():
     fe = FakeEvents(cap=10_000)  # the batch is a plain NS with no rate_limit attribute, like SDK 0.1.0
     c, slept = make(fe)
-    r = run(c, 12)
-    assert [x.event_id for x in r.results] == [f"e{i}" for i in range(12)]
+    r = run(c, 8)  # one chunk of 8 (the default max batch): fits in one request
+    assert [x.event_id for x in r.results] == [f"e{i}" for i in range(8)]
     assert all(is_verdict(x) for x in r.results)
-    assert slept == []  # one chunk of 12 at t=0: only the pacer's own spacing, no penalty
+    assert slept == []  # one chunk at t=0: only the pacer's own spacing, no penalty
 
 
 def test_max_events_per_request_is_clamped_between_1_and_50():
