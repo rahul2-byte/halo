@@ -583,6 +583,7 @@ def main(argv=None) -> None:
            "eval_ids": len(keys["ids"]), "eval_template_seed": len(keys["tseed"]),
            "eval_files_sha": len(keys["files"])},
            "sft_ids": sorted(i["id"] for i in sft), "rl_ids": sorted(i["id"] for i in rl),
+           "prompt_sha": {i["id"]: i["prompt_sha"] for i in sft + rl},
            "replaced": replaced, "files": {}}
     for name in ["sft_pool.jsonl", "rl_pool.jsonl", "general_replay_ids.txt", "files_sft.tar", "files_rl.tar",
                  "report.md"]:

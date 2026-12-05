@@ -336,24 +336,55 @@ def guard_leakage(rows: list[dict], src: str, banned: set[str], excl: set[str], 
         raise SystemExit(f"LEAKAGE in source {src}: " + "; ".join(f"{k}: {len(v)} rows, e.g. {sorted(set(v))[:3]}" for k, v in sorted(bad.items())))
 
 
+# General-skills replay sources (fixed rows, not SensorBench items; see build_replay.py).
+GENERAL_SKILL_SOURCES = ("argilla/apigen-function-calling", "smoltalk/", "openai/gsm8k", "meta-math/MetaMathQA")
+FROZEN_DEFAULT = ROOT / "data/frozen_questions/v1"
+
+
+def _user_text(prompt) -> str:
+    if isinstance(prompt, str):
+        return prompt
+    return next((m.get("content", "") for m in (prompt or []) if m.get("role") == "user"), "")
+
+
 def guard_frozen(rows: list[dict], src: str, frozen_dir: Path) -> None:
-    """HARD ERROR on a SensorBench row whose item is not in the frozen SFT pool, or is in the frozen RL pool.
-    Reads sft_ids/rl_ids from frozen_dir/manifest.json (written by freeze_questions.py). Replay rows are not checked."""
+    """HARD ERROR unless every SensorBench row is a frozen SFT item whose user prompt is the frozen prompt.
+
+    Refused: an id in the frozen RL pool; an id outside the frozen SFT pool; a prompt whose sha256 differs from
+    the frozen item's prompt_sha (a trace on replaced wording); a row with no template that is not a general-skills
+    replay row. Reads frozen_dir/manifest.json (written by freeze_questions.py).
+    """
     man = json.loads((frozen_dir / "manifest.json").read_text())
-    sft, rl = set(man["sft_ids"]), set(man["rl_ids"])
-    bad_rl, unknown = [], []
+    sft, rl, prompt_sha = set(man["sft_ids"]), set(man["rl_ids"]), man["prompt_sha"]
+    bad_rl, unknown, stale, untemplated = [], [], [], []
     for r in rows:
-        if r.get("family") == "replay" or not r.get("template"):
+        if r.get("family") == "replay" or str(r.get("generated_with", "")).startswith(GENERAL_SKILL_SOURCES):
             continue
         i = r.get("id")
-        if i in rl:
+        if not r.get("template"):
+            untemplated.append(i)
+        elif i in rl:
             bad_rl.append(i)
         elif i not in sft:
             unknown.append(i)
-    if bad_rl or unknown:
-        raise SystemExit(f"FROZEN GUARD in source {src}: {len(bad_rl)} rows are frozen RL-pool items (e.g. "
-                         f"{sorted(set(bad_rl))[:3]}), {len(unknown)} rows are not in the frozen SFT pool "
-                         f"(e.g. {sorted(set(unknown))[:3]}); rebuild from {frozen_dir} or drop them")
+        elif hashlib.sha256(_user_text(r.get("prompt")).encode("utf-8")).hexdigest() != prompt_sha[i]:
+            stale.append(i)
+    problems = [(bad_rl, "frozen RL-pool items"), (unknown, "rows not in the frozen SFT pool"),
+                (stale, "rows whose prompt differs from the frozen wording (stale trace)"),
+                (untemplated, "non-replay rows with no template")]
+    if any(ids for ids, _ in problems):
+        parts = "; ".join(f"{len(ids)} {what} (e.g. {sorted(set(map(str, ids)))[:3]})" for ids, what in problems if ids)
+        raise SystemExit(f"FROZEN GUARD in source {src}: {parts}; rebuild the mix from {frozen_dir} or drop them")
+
+
+def frozen_guard_dir(frozen: Path | None, no_frozen: bool, default: Path = FROZEN_DEFAULT) -> Path | None:
+    """The frozen set `final` is checked against: --frozen DIR, else `default` when it exists, else None.
+    --no-frozen turns the guard off."""
+    if no_frozen:
+        return None
+    if frozen is not None:
+        return frozen
+    return default if (default / "manifest.json").exists() else None
 
 
 def find_tokenizer(spec: str | None) -> tuple:
@@ -672,7 +703,9 @@ def main(argv=None):
     f.add_argument("--no-real", action="store_true", help="same as --drop-source real; bypasses the real-fraction balancing and the real_min > 0 check")
     f.add_argument("--tag", default=None, help="output suffix: sft_final_t{N}_{tag}.jsonl, val_final_t{N}_{tag}.jsonl, manifest_t{N}_{tag}.json")
     f.add_argument("--out", required=True)
-    f.add_argument("--frozen", default=None, metavar="DIR", help="frozen question set dir (data/frozen_questions/v1): refuse SensorBench rows outside its sft_ids or inside its rl_ids")
+    fz = f.add_mutually_exclusive_group()
+    fz.add_argument("--frozen", default=None, metavar="DIR", help="frozen question set dir (default data/frozen_questions/v1 when it exists): refuse SensorBench rows that are not frozen SFT items with the frozen prompt")
+    fz.add_argument("--no-frozen", action="store_true", help="turn the frozen-set guard off")
     f.add_argument("--exclude-ids", nargs="*", default=[], help="jsonl files; rows with split != train (or bare id strings) are refused")
     f.add_argument("--exclude-all-ids", nargs="*", default=DEFAULT_EXCLUDE_ALL, help="jsonl files whose every id is refused (default: eval_real, heldout_real)")
     f.add_argument("--real-items", default=REAL_TRAIN_ITEMS, help="train_real items jsonl; real traces must belong to it ('' to skip)")
@@ -680,6 +713,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "final":
         rel = lambda p: Path(p) if Path(p).is_absolute() else ROOT / p
+        frozen = frozen_guard_dir(rel(a.frozen) if a.frozen else None, a.no_frozen)
+        print(f"frozen guard: {'ON, ' + str(frozen) if frozen else 'OFF (--no-frozen or no frozen set found)'}", flush=True)
         mt = a.max_turns if a.max_turns is not None else 16
         sci = True if a.sci_libs is None else a.sci_libs
         res = final({n: rel(getattr(a, n)) for n in FINAL_SOURCES}, rel(a.out), max_turns=mt, sci_libs=sci,
@@ -690,7 +725,7 @@ def main(argv=None):
                     exclude_all_ids=[rel(p) for p in a.exclude_all_ids if rel(p).exists()],
                     real_items=rel(a.real_items) if a.real_items and rel(a.real_items).exists() else None, tokenizer=a.tokenizer,
                     sample_rows=a.sample_rows, drop_sources=a.drop_source, no_real=a.no_real, tag=a.tag,
-                    drop_rows=[rel(p) for p in a.drop_rows], frozen=rel(a.frozen) if a.frozen else None)
+                    drop_rows=[rel(p) for p in a.drop_rows], frozen=frozen)
         res = {"out": str(rel(a.out)), "max_turns": mt, "sci_libs": sci, "rows": res["rows"], "items": res["items"],
                "real_fraction_nonreplay": res["real_fraction_nonreplay"], "replay": res["replay"], "token_counter": res["token_counter"],
                "tokens_train": res["tokens_train"], "val_item_overlap_with_train": res["val_item_overlap_with_train"]}
