@@ -336,6 +336,26 @@ def guard_leakage(rows: list[dict], src: str, banned: set[str], excl: set[str], 
         raise SystemExit(f"LEAKAGE in source {src}: " + "; ".join(f"{k}: {len(v)} rows, e.g. {sorted(set(v))[:3]}" for k, v in sorted(bad.items())))
 
 
+def guard_frozen(rows: list[dict], src: str, frozen_dir: Path) -> None:
+    """HARD ERROR on a SensorBench row whose item is not in the frozen SFT pool, or is in the frozen RL pool.
+    Reads sft_ids/rl_ids from frozen_dir/manifest.json (written by freeze_questions.py). Replay rows are not checked."""
+    man = json.loads((frozen_dir / "manifest.json").read_text())
+    sft, rl = set(man["sft_ids"]), set(man["rl_ids"])
+    bad_rl, unknown = [], []
+    for r in rows:
+        if r.get("family") == "replay" or not r.get("template"):
+            continue
+        i = r.get("id")
+        if i in rl:
+            bad_rl.append(i)
+        elif i not in sft:
+            unknown.append(i)
+    if bad_rl or unknown:
+        raise SystemExit(f"FROZEN GUARD in source {src}: {len(bad_rl)} rows are frozen RL-pool items (e.g. "
+                         f"{sorted(set(bad_rl))[:3]}), {len(unknown)} rows are not in the frozen SFT pool "
+                         f"(e.g. {sorted(set(unknown))[:3]}); rebuild from {frozen_dir} or drop them")
+
+
 def find_tokenizer(spec: str | None) -> tuple:
     """(tokenizer, label): a tokenizer.json path, 'chars', or any Qwen tokenizer cached in ~/.cache/huggingface;
     (None, chars/3.5 label) when no cached tokenizer or no tokenizers lib is available."""
@@ -450,7 +470,7 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
           exclude_ids: list[Path] | None = None, exclude_all_ids: list[Path] | None = None,
           real_items: Path | None = None, tokenizer: str | None = None,
           sample_rows: int | None = None, drop_sources: list[str] | None = None, no_real: bool = False,
-          tag: str | None = None, drop_rows: list[Path] | None = None) -> dict:
+          tag: str | None = None, drop_rows: list[Path] | None = None, frozen: Path | None = None) -> dict:
     """Build the final SFT set: all trace sources normalised to one env setting, real share balanced to
     --real-frac, replay mixed in at --replay-frac, validation split by item id. Writes sft_final_t{N}.jsonl,
     val_final_t{N}.jsonl and manifest_t{N}.json under ``out`` (with ``_{tag}`` before the extension when
@@ -494,6 +514,8 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
             continue
         raw = read_jsonl(Path(p))
         guard_leakage(raw, name, banned, excl, real_ids if is_real else None, floor=floor)
+        if frozen is not None:
+            guard_frozen(raw, name, frozen)
         c = counts[name] = Counter(raw=len(raw), dropped_forced_final=0, dropped_incomplete=0, dropped_over_max_calls=0,
                                    dropped_over_max_tokens=0, dropped_duplicate_messages=0, dropped_path_cap=0)
         rows = [r for r in raw if not is_forced_final(r)]
@@ -650,6 +672,7 @@ def main(argv=None):
     f.add_argument("--no-real", action="store_true", help="same as --drop-source real; bypasses the real-fraction balancing and the real_min > 0 check")
     f.add_argument("--tag", default=None, help="output suffix: sft_final_t{N}_{tag}.jsonl, val_final_t{N}_{tag}.jsonl, manifest_t{N}_{tag}.json")
     f.add_argument("--out", required=True)
+    f.add_argument("--frozen", default=None, metavar="DIR", help="frozen question set dir (data/frozen_questions/v1): refuse SensorBench rows outside its sft_ids or inside its rl_ids")
     f.add_argument("--exclude-ids", nargs="*", default=[], help="jsonl files; rows with split != train (or bare id strings) are refused")
     f.add_argument("--exclude-all-ids", nargs="*", default=DEFAULT_EXCLUDE_ALL, help="jsonl files whose every id is refused (default: eval_real, heldout_real)")
     f.add_argument("--real-items", default=REAL_TRAIN_ITEMS, help="train_real items jsonl; real traces must belong to it ('' to skip)")
@@ -667,7 +690,7 @@ def main(argv=None):
                     exclude_all_ids=[rel(p) for p in a.exclude_all_ids if rel(p).exists()],
                     real_items=rel(a.real_items) if a.real_items and rel(a.real_items).exists() else None, tokenizer=a.tokenizer,
                     sample_rows=a.sample_rows, drop_sources=a.drop_source, no_real=a.no_real, tag=a.tag,
-                    drop_rows=[rel(p) for p in a.drop_rows])
+                    drop_rows=[rel(p) for p in a.drop_rows], frozen=rel(a.frozen) if a.frozen else None)
         res = {"out": str(rel(a.out)), "max_turns": mt, "sci_libs": sci, "rows": res["rows"], "items": res["items"],
                "real_fraction_nonreplay": res["real_fraction_nonreplay"], "replay": res["replay"], "token_counter": res["token_counter"],
                "tokens_train": res["tokens_train"], "val_item_overlap_with_train": res["val_item_overlap_with_train"]}
