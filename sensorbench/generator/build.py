@@ -1,4 +1,9 @@
-"""CLI: python -m sensorbench.generator.build --split train|eval|fresh|unseen --n N --seed S --out data/sensorbench/"""
+"""CLI: python -m sensorbench.generator.build --split train|eval|fresh|unseen|eval_v1|fresh_v1 --n N --seed S --out data/sensorbench/
+
+`eval`/`fresh` cover ALL registered v2 question types (40 = 33 trained + 7 held out), round-robin, held-out
+schemas, no paraphrases (see v2.build_eval_v2). `eval_v1`/`fresh_v1` keep the old v1-only 15-type eval/fresh
+(same seed bases, so earlier numbers stay reproducible). `train` is unchanged (v1 train items, byte-identical).
+"""
 from __future__ import annotations
 
 import argparse
@@ -15,7 +20,12 @@ from .templates import ALL_TEMPLATES, TRAIN_TEMPLATES
 
 FAMILY_ABBR = {"resample": "rs", "rolling": "ro", "anomaly": "an", "joins": "jn", "timezones": "tz"}
 TIER_ABBR = {"easy": "easy", "medium": "med", "hard": "hard"}
-DEFAULT_N = {"train": 6000, "eval": 600, "fresh": 600, "unseen": 120}
+# eval/fresh are built by v2.build_eval_v2 over all 40 types: n=200 -> 5 items per type (>= 5 required);
+# the v1-only splits keep their old default of 600.
+DEFAULT_N = {"train": 6000, "eval": 200, "fresh": 200, "unseen": 120, "eval_v1": 600, "fresh_v1": 600}
+# seed base of the v1-only splits (eval_v1/fresh_v1 reuse the eval/fresh bases so they reproduce the old items)
+V1_SEED_LABEL = {"eval_v1": "eval", "fresh_v1": "fresh"}
+SPLITS = ("train", "eval", "fresh", "unseen", "eval_v1", "fresh_v1")
 MAX_ATTEMPTS = 60
 
 
@@ -54,8 +64,11 @@ def build_split(split: str, n: int, seed: int, out: Path) -> dict:
     if split == "unseen":
         from .v2 import build_unseen  # lazy: v2 imports this module
         return build_unseen(n, seed, out)
+    if split in ("eval", "fresh"):
+        from .v2 import build_eval_v2  # lazy: v2 imports this module; all 40 v2 types, round-robin
+        return build_eval_v2(split, n, seed, out)
     templates = list(TRAIN_TEMPLATES) if split == "train" else list(ALL_TEMPLATES)
-    base = SPLIT_SEED_BASE[split] + seed
+    base = SPLIT_SEED_BASE[V1_SEED_LABEL.get(split, split)] + seed
     rows = []
     for i in range(n):
         task = generate(templates[i % len(templates)], base + i, split)
@@ -73,15 +86,16 @@ def build_split(split: str, n: int, seed: int, out: Path) -> dict:
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--split", required=True, choices=["train", "eval", "fresh", "unseen"])
+    ap.add_argument("--split", required=True, choices=list(SPLITS))
     ap.add_argument("--n", type=int, default=None)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="data/sensorbench/")
     a = ap.parse_args(argv)
     n = a.n if a.n is not None else DEFAULT_N[a.split]
     t = time.time()
-    build_split(a.split, n, a.seed, Path(a.out))
-    print(f"wrote {n} {a.split} items to {a.out} in {time.time() - t:.1f}s")
+    res = build_split(a.split, n, a.seed, Path(a.out))
+    extra = "" if "rows" not in res or len(res) == 1 else f" { {k: v for k, v in res.items() if k != 'rows'} }"
+    print(f"wrote {n} {a.split} items to {a.out} in {time.time() - t:.1f}s{extra}")
 
 
 if __name__ == "__main__":

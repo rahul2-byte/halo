@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # One-command SensorBench eval (run inside the Halo image, repo root on PYTHONPATH, 1 GPU):
-#   bash sensorbench/scripts/eval.sh <hf_model_id> [--split eval|fresh|unseen] [--n N] [--seeds 0,1,2] [--out DIR] [--fresh-seed S] [--offset K] [--templates a,b]
+#   bash sensorbench/scripts/eval.sh <hf_model_id> [--split eval|fresh|eval_v1|fresh_v1|unseen|train|...] [--n N] [--seeds 0,1,2] [--out DIR] [--fresh-seed S] [--offset K] [--templates a,b]
 # --split train --offset K --templates a,b: eval on TRAIN items (self-distillation); skips the first K, keeps only those
 # templates, refuses held-out templates. Builds the split deterministically (eval: seed 0; fresh/unseen: --fresh-seed, default 0; unseen = v2-only question types never seen in training) into a temp dir, serves the model
 # with vLLM (hermes tool parser, 16k context), runs the multi-turn tool loop with the training sandbox + grader.
+#
+# Splits (what changed): `--split eval|fresh` now covers ALL 40 registered v2 question types (33 trained + 7 held out,
+# round-robin over ALL_V2, held-out schemas only, no paraphrases, two-oracle agreement per item where a second oracle
+# exists); the default --n is 200 = exactly 5 items per type. `--split eval_v1|fresh_v1` keeps the old v1-only 15-type
+# eval/fresh (default --n 600, same seed bases: eval 1e6+, fresh 2e6+) so earlier numbers stay reproducible. Seed bases
+# are unchanged (eval 1,000,000 / fresh 2,000,000), so eval items never collide with train seeds or ids.
+# Packaged 40-type eval sets: --items_tar data/items/eval40_batch{1..8}.tar (5 types each, split label `eval`) with
+# --split eval; --templates "a,b,..." still filters inside a tar.
 #
 # Endpoint mode (preferred by the competition guide): set VLLM_SERVER_URL=http://host:8000[/v1] and no server is
 # started here; the endpoint must serve <hf_model_id> under that exact name. Launch it like this:
@@ -11,7 +19,8 @@
 #     --enable-auto-tool-choice --tool-call-parser hermes --gpu-memory-utilization 0.85
 # Model and seed go in as arguments: first arg = model, --seeds 0,1,2 (sampling seeds), --fresh-seed S (data seed for
 # --split fresh). Wall clock is capped at EVAL_DEADLINE_S (default 6600 s, under the 2 h limit); partial results are
-# written if it is hit. Exit status is non-zero if the server is dead or >20% of calls fail at the API.
+# written if it is hit. Episodes run concurrently (run_eval --concurrency, default 32); models/variants run one after
+# another and share the one EVAL_DEADLINE_S budget. Exit status is non-zero if the server is dead or >20% of calls fail at the API.
 #
 # LoRA sweep: LORA_ADAPTERS="nameA=org/repoA,nameB=org/repoB" downloads each adapter repo, serves vLLM ONCE on the base
 # <hf_model_id> with --enable-lora --lora-modules, then runs run_eval for the base (into $OUT/base) and for each adapter
@@ -129,7 +138,7 @@ fetch_items_tar() {
 
 # sourced (tests): only define the helpers above
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
-MODEL="${1:?usage: eval.sh <hf_model_id> [--split eval|fresh|unseen] [--n N] [--seeds 0,1,2] [--out DIR]}"; shift
+MODEL="${1:?usage: eval.sh <hf_model_id> [--split eval|fresh|eval_v1|fresh_v1|unseen] [--n N] [--seeds 0,1,2] [--out DIR]}"; shift
 SPLIT=eval; SPLIT_GIVEN=0; ITEMS_TAR_ARG="${ITEMS_TAR:-}"; N=""; SEEDS="0,1,2"; OUT=""; FRESH_SEED=0; EXTRA=(); OFFSET=0; TEMPLATES=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -142,7 +151,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -z "$ITEMS_TAR_ARG" ] || [ "$SPLIT_GIVEN" = 1 ] || SPLIT=train   # a prepared set without --split is evaluated as train items
-case "$SPLIT" in eval|fresh|unseen|train|train_real|eval_real|heldout_real) ;; *) echo "unknown --split $SPLIT" >&2; exit 2;; esac
+case "$SPLIT" in eval|fresh|eval_v1|fresh_v1|unseen|train|train_real|eval_real|heldout_real) ;; *) echo "unknown --split $SPLIT" >&2; exit 2;; esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; cd "$ROOT"
 export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
 PY="${PYTHON:-python}"
@@ -156,7 +165,7 @@ PORT="${VLLM_PORT:-8000}"
 cleanup() { [ -n "${VPID:-}" ] && { kill -TERM -- "-$VPID" 2>/dev/null || kill "$VPID" 2>/dev/null; wait "$VPID" 2>/dev/null; } || true; rm -rf "$DATA"; }
 trap cleanup EXIT
 
-SEED=0; { [ "$SPLIT" = fresh ] || [ "$SPLIT" = unseen ]; } && SEED="$FRESH_SEED"
+SEED=0; { [ "$SPLIT" = fresh ] || [ "$SPLIT" = fresh_v1 ] || [ "$SPLIT" = unseen ]; } && SEED="$FRESH_SEED"
 if { [ "$SPLIT" = train ] || [ "$SPLIT" = train_real ]; } && [ -n "$TEMPLATES" ]; then   # refuse held-out question types before building anything
   "$PY" -c "
 import sys

@@ -61,10 +61,11 @@ def test_determinism(tid):
 
 
 def test_build_cli_byte_identical(tmp_path):
+    # eval_v1 = the old v1-only eval split (eval/fresh themselves are v2 now; see test_eval_v2_split.py)
     for d in ("a", "b"):
-        build_split("eval", 30, 5, tmp_path / d)
-    assert (tmp_path / "a" / "eval.jsonl").read_bytes() == (tmp_path / "b" / "eval.jsonl").read_bytes()
-    rows = [json.loads(l) for l in (tmp_path / "a" / "eval.jsonl").read_text().splitlines()]
+        build_split("eval_v1", 30, 5, tmp_path / d)
+    assert (tmp_path / "a" / "eval_v1.jsonl").read_bytes() == (tmp_path / "b" / "eval_v1.jsonl").read_bytes()
+    rows = [json.loads(l) for l in (tmp_path / "a" / "eval_v1.jsonl").read_text().splitlines()]
     assert len(rows) == 30 and len({r["id"] for r in rows}) == 30
     for r in rows:
         for name, rel in r["files"].items():
@@ -73,11 +74,12 @@ def test_build_cli_byte_identical(tmp_path):
 
 
 def test_train_eval_disjoint(tmp_path):
+    # eval_v1/fresh_v1 = the v1-only splits (v1 templates, v1 held-out schemas); `eval`/`fresh` are v2 (40 types)
     build_split("train", 36, 0, tmp_path)
-    build_split("eval", 45, 0, tmp_path)
-    build_split("fresh", 45, 0, tmp_path)
+    build_split("eval_v1", 45, 0, tmp_path)
+    build_split("fresh_v1", 45, 0, tmp_path)
     load = lambda s: [json.loads(l) for l in (tmp_path / f"{s}.jsonl").read_text().splitlines()]
-    tr, ev, fr = load("train"), load("eval"), load("fresh")
+    tr, ev, fr = load("train"), load("eval_v1"), load("fresh_v1")
     assert not {r["template"] for r in tr} & set(HELDOUT_TEMPLATES)
     assert {r["template"] for r in ev} == set(ALL_TEMPLATES)
     assert {r["schema_id"] for r in tr} <= set(TRAIN_SCHEMA_IDS)

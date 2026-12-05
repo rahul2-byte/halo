@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import oracle, paraphrase
+from . import oracle, oracle_alt, paraphrase
 from .build import FAMILY_ABBR as _ABBR_V1, TIER_ABBR, _degenerate, generate as generate_v1, task_id as task_id_v1
 from .schemas import SCHEMAS, SPLIT_SEED_BASE, TRAIN_SCHEMA_IDS, HELDOUT_SCHEMA_IDS, UNIT_RANGE, Ctx, Task
 from .schemas_v2 import NEW_HELDOUT_SCHEMA_IDS, NEW_SCHEMAS, NEW_TRAIN_SCHEMA_IDS, UNIT_RANGE_NEW
@@ -138,6 +138,42 @@ def build_unseen(n: int, seed: int, out: Path) -> dict:
         for row in rows:
             f.write(json.dumps(row, sort_keys=True) + "\n")
     return {"rows": len(rows)}
+
+
+def build_eval_v2(split: str, n: int, seed: int, out: Path) -> dict:
+    """`eval`/`fresh` split over ALL registered v2 question types (40 = 33 trained + 7 held out): round-robin over
+    sorted(ALL_V2) so the types are balanced (n=200 -> exactly 5 items per type), held-out schemas only
+    (V2_HELDOUT_SCHEMA_IDS), paraphrased=False (comparable with earlier numbers). Seeds are
+    SPLIT_SEED_BASE[split] + seed + i (eval 1e6.., fresh 2e6..; disjoint from every train seed). Where a second
+    stdlib oracle exists (NEW_ALT / oracle_alt.ALT), an item is rejected unless both oracles agree."""
+    rows: list = []
+    t0 = time.time()
+    order = sorted(ALL_V2)
+    pool = V2_HELDOUT_SCHEMA_IDS
+    base = SPLIT_SEED_BASE[split] + seed
+    s, i, checked, skipped = base, 0, 0, 0
+    while len(rows) < n:
+        t = order[i % len(order)]
+        sid = pool[i % len(pool)]
+        try:
+            task = generate_v2(t, s, split, schema_id=sid, paraphrased=False)
+        except RuntimeError:            # degenerate (template, seed): skip to the next seed, deterministic
+            skipped += 1
+            s += 1
+            continue
+        alt = NEW_ALT.get(t) or oracle_alt.ALT.get(t)
+        if alt is not None:
+            checked += 1
+            if not _close(alt(task.files, task.params), task.value):
+                raise RuntimeError(f"second oracle disagrees: {t} seed={s}")
+        _write(out, split, task, rows)
+        i += 1
+        s += 1
+    with open(out / f"{split}.jsonl", "w", newline="\n") as f:
+        for row in rows:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+    return {"rows": len(rows), "two_oracle_checked": checked, "degenerate_skips": skipped,
+            "secs": round(time.time() - t0, 1)}
 
 
 def build_v2_split(split: str, out: Path, n_train: int = 10_000, per_template: int = 40, seed: int = 0,

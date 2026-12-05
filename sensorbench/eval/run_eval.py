@@ -38,7 +38,15 @@ def heldout_templates(split: str | None = None) -> set[str]:
             return set(UNSEEN_TEMPLATES)
         except Exception:  # generator deps missing
             return set()
-    try:
+    if split in (None, "eval", "fresh"):
+        # the eval/fresh splits cover all 40 registered v2 types; the 7 held-out ones (3 v1 + 4 v2-only) are
+        # HELDOUT_V2, so the trained vs held-out breakdown in the summary covers all of them
+        try:
+            from sensorbench.generator.v2 import HELDOUT_V2
+            return set(HELDOUT_V2)
+        except Exception:  # generator deps missing
+            pass
+    try:  # v1-only splits (eval_v1/fresh_v1/train): the 3 v1 held-out types
         from sensorbench.generator.templates import ALL_TEMPLATES, TRAIN_TEMPLATES
         return set(ALL_TEMPLATES) - set(TRAIN_TEMPLATES)
     except Exception:  # generator deps missing
