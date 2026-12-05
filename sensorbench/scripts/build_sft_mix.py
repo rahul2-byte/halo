@@ -24,13 +24,16 @@ over-long traces, balances the real share to --real-frac, adds --replay-frac of 
 to ROW_KEYS: family "replay", tier = category, generated_with = source; their license/source counts go in the
 manifest), and splits validation by item id. Writes sft_final_t{N}.jsonl, val_final_t{N}.jsonl and
 manifest_t{N}.json under --out. Ablation flags: --sample-rows N keeps ~N non-replay rows (whole items, real and
-other sampled separately, val split after sampling), --drop-source NAME / --no-real skip sources, --tag NAME
+other sampled separately, val split after sampling), --drop-source NAME / --no-real skip sources, --drop-rows FILE
+(repeatable; 'id<TAB>row_sha' or bare 'id' lines from check_answer_grounding.py, matched on the normalised prompt
+after normalisation and before the path cap/dedupe, counted as dropped_listed, not a leakage error), --tag NAME
 suffixes the output files (sft_final_t{N}_{tag}.jsonl etc.).
 """
 from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import importlib
 import json
 import random
@@ -169,6 +172,32 @@ def dedup(rows: list[dict]) -> list[dict]:
             seen.add(r["id"])
             out.append(r)
     return out
+
+
+def row_sha(prompt) -> str:
+    """First 16 hex chars of sha256 over json.dumps(prompt, sort_keys=True) - the row identity used by --drop-rows.
+    Computed on the NORMALISED prompt (the one written to sft_final_t{N}.jsonl), so drop files must come from a file
+    built by the same build (see sensorbench/scripts/check_answer_grounding.py)."""
+    return hashlib.sha256(json.dumps(prompt, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def load_drop_rows(paths: list[Path]) -> tuple[dict[str, set[str]], set[str]]:
+    """(id -> set of row_shas, bare ids) from --drop-rows files: each non-empty line is ``id<TAB>row_sha`` (drop that
+    one path) or a bare ``id`` (drop every path of the item)."""
+    shas: dict[str, set[str]] = {}
+    bare: set[str] = set()
+    for p in paths:
+        for line in Path(p).read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if "\t" in line:
+                i, s = line.split("\t", 1)
+                if i.strip() and s.strip():
+                    shas.setdefault(i.strip(), set()).add(s.strip())
+            else:
+                bare.add(line)
+    return shas, bare
 
 
 def write(out: Path, name: str, parts: list[tuple[str, list[dict]]], notes: dict, replay: list[dict] | None = None,
@@ -421,19 +450,26 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
           exclude_ids: list[Path] | None = None, exclude_all_ids: list[Path] | None = None,
           real_items: Path | None = None, tokenizer: str | None = None,
           sample_rows: int | None = None, drop_sources: list[str] | None = None, no_real: bool = False,
-          tag: str | None = None) -> dict:
+          tag: str | None = None, drop_rows: list[Path] | None = None) -> dict:
     """Build the final SFT set: all trace sources normalised to one env setting, real share balanced to
     --real-frac, replay mixed in at --replay-frac, validation split by item id. Writes sft_final_t{N}.jsonl,
     val_final_t{N}.jsonl and manifest_t{N}.json under ``out`` (with ``_{tag}`` before the extension when
     ``tag`` is given); returns the manifest. ``drop_sources``/``no_real`` skip trace sources entirely
     (--no-real also bypasses the real-fraction balancing and its range check), ``sample_rows`` keeps ~N
     non-replay rows (whole items, round-robin across templates, real and other rows sampled separately so
-    the real fraction survives) before the train/val split."""
+    the real fraction survives) before the train/val split. ``drop_rows`` are files with ``id<TAB>row_sha``
+    or bare ``id`` lines (as written by sensorbench/scripts/check_answer_grounding.py): matching rows are
+    removed after normalisation and before the path cap/dedupe, counted per source as ``dropped_listed``
+    and recorded in the manifest (NOT a leakage error). row_sha is computed on the normalised prompt that
+    gets written, so the ids/shas must come from a file built by the same build (e.g.
+    data/final_mix/sft_final_t16.jsonl). Without ``drop_rows`` the behaviour is unchanged."""
     variant = variant or ("efficient_libs" if sci_libs else "efficient")
     fmt = dict(max_turns=max_turns, variant=variant, sci_libs=sci_libs)
     drop = set(drop_sources or [])
     if no_real:
         drop.add("real")
+    drop_files = [Path(p) for p in (drop_rows or [])]
+    sha_map, bare_ids = load_drop_rows(drop_files) if drop_files else ({}, set())
     unknown = sorted(drop - set(FINAL_SOURCES))
     if unknown:
         raise SystemExit(f"--drop-source must be one of {sorted(FINAL_SOURCES)}, got {unknown}")
@@ -477,6 +513,14 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
         toks = estimate_tokens(slim, tok)
         kept = [(r, t) for r, t in zip(slim, toks) if t <= max_tokens]
         c["dropped_over_max_tokens"] = len(slim) - len(kept)
+        if sha_map or bare_ids:
+            kept2 = []
+            for r, t in kept:
+                if r["id"] in bare_ids or row_sha(r["prompt"]) in sha_map.get(r["id"], ()):
+                    c["dropped_listed"] += 1
+                else:
+                    kept2.append((r, t))
+            kept = kept2
         for r, t in kept:
             r["_tok"] = t
         cand[is_real] += [r for r, _ in kept]
@@ -554,6 +598,11 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
         "by_source_final": dict(Counter(r["_src"] for r in main_rows)) | ({"replay": len(replay_rows)} if replay_rows else {}),
         "by_template": dict(sorted(Counter(r.get("template") or "replay" for r in train_rows).items())),
     }
+    if drop_files:
+        man["drop_rows"] = {"files": [str(p) for p in drop_files],
+                            "id_sha_entries": sum(len(v) for v in sha_map.values()), "bare_id_entries": len(bare_ids),
+                            "dropped_total": sum(c.get("dropped_listed", 0) for c in counts.values()),
+                            "per_source": {n: c.get("dropped_listed", 0) for n, c in counts.items()}}
     (out / f"manifest_t{max_turns}{sfx}.json").write_text(json.dumps(man, indent=1))
     return man
 
@@ -596,6 +645,8 @@ def main(argv=None):
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--sample-rows", type=int, default=None, help="keep ~N non-replay rows (whole items, round-robin across templates; real and other rows sampled separately) after all filters and the real balance; train/val split after sampling")
     f.add_argument("--drop-source", action="append", default=[], metavar="NAME", help=f"skip this trace source entirely, one of {sorted(FINAL_SOURCES)} (repeatable)")
+    f.add_argument("--drop-rows", action="append", default=[], metavar="FILE",
+                   help="repeatable file with 'id<TAB>row_sha' lines (drop that one path only) or bare 'id' lines (drop every path of the item); matching rows are removed after normalisation and before the path cap/dedupe, counted per source as dropped_listed and recorded in the manifest (not a leakage error). row_sha is sha256(json.dumps(prompt, sort_keys=True))[:16] of the NORMALISED prompt written to the output jsonl, so the ids/shas must come from a file built by the same build (e.g. data/final_mix/sft_final_t16.jsonl, as written by sensorbench/scripts/check_answer_grounding.py)")
     f.add_argument("--no-real", action="store_true", help="same as --drop-source real; bypasses the real-fraction balancing and the real_min > 0 check")
     f.add_argument("--tag", default=None, help="output suffix: sft_final_t{N}_{tag}.jsonl, val_final_t{N}_{tag}.jsonl, manifest_t{N}_{tag}.json")
     f.add_argument("--out", required=True)
@@ -615,7 +666,8 @@ def main(argv=None):
                     max_tokens=a.max_tokens, val_frac=a.val_frac, seed=a.seed, exclude_ids=[rel(p) for p in a.exclude_ids],
                     exclude_all_ids=[rel(p) for p in a.exclude_all_ids if rel(p).exists()],
                     real_items=rel(a.real_items) if a.real_items and rel(a.real_items).exists() else None, tokenizer=a.tokenizer,
-                    sample_rows=a.sample_rows, drop_sources=a.drop_source, no_real=a.no_real, tag=a.tag)
+                    sample_rows=a.sample_rows, drop_sources=a.drop_source, no_real=a.no_real, tag=a.tag,
+                    drop_rows=[rel(p) for p in a.drop_rows])
         res = {"out": str(rel(a.out)), "max_turns": mt, "sci_libs": sci, "rows": res["rows"], "items": res["items"],
                "real_fraction_nonreplay": res["real_fraction_nonreplay"], "replay": res["replay"], "token_counter": res["token_counter"],
                "tokens_train": res["tokens_train"], "val_item_overlap_with_train": res["val_item_overlap_with_train"]}

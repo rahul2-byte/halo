@@ -257,3 +257,68 @@ def test_tag_suffixes_output_files(tmp_path):
         assert (out / fn).exists()
     assert not (out / "manifest_t16.json").exists()
     assert json.loads((out / "manifest_t16_m1.json").read_text())["tag"] == "m1"
+
+
+def norm_prompt(row, **kw):
+    """The prompt of the row as `final` normalises it with the build() defaults (t16, efficient, no sci-libs)."""
+    fmt = dict(max_turns=16, variant="efficient", sci_libs=False)
+    fmt.update(kw)
+    return b.convert(row, **fmt)["prompt"]
+
+
+def test_drop_rows_id_sha_drops_one_path_only(tmp_path):
+    rows = [trace("a-x-000001", path=p, tag=str(p)) for p in (1, 2, 3)] + [trace("a-x-000002")]
+    sha2 = b.row_sha(norm_prompt(trace("a-x-000001", path=2, tag="2")))
+    drop = tmp_path / "drop.txt"
+    drop.write_text(f"a-x-000001\t{sha2}\n")
+    m = build(tmp_path / "a", {"teacher_old": rows}, drop_rows=[drop])
+    got = out_rows(tmp_path / "a")
+    assert len(got) == 3 and sum(r["id"] == "a-x-000001" for r in got) == 2
+    assert not any("step02" in (mm.get("content") or "") for r in got for mm in r["prompt"] if mm["role"] == "assistant")
+    c = m["per_source"]["teacher_old"]
+    assert c["dropped_listed"] == 1 and c["after_filters"] == 3 and c["dropped_path_cap"] == 0
+    man = json.loads((tmp_path / "a" / "out" / "manifest_t16.json").read_text())
+    assert man["drop_rows"]["files"] == [str(drop)]
+    assert man["drop_rows"]["id_sha_entries"] == 1 and man["drop_rows"]["bare_id_entries"] == 0
+    assert man["drop_rows"]["dropped_total"] == 1 and man["drop_rows"]["per_source"] == {"teacher_old": 1}
+    assert man["per_source"]["teacher_old"]["dropped_listed"] == 1
+
+
+def test_drop_rows_bare_id_drops_all_paths_of_the_item(tmp_path):
+    rows = [trace("a-x-000001", path=p, tag=str(p)) for p in (1, 2, 3)] + [trace("b-x-000002", path=p, tag=str(p)) for p in (1, 2)]
+    drop = tmp_path / "drop.txt"
+    drop.write_text("a-x-000001\n")
+    m = build(tmp_path / "a", {"teacher_old": rows}, drop_rows=[drop])
+    got = out_rows(tmp_path / "a")
+    assert {r["id"] for r in got} == {"b-x-000002"} and len(got) == 2
+    c = m["per_source"]["teacher_old"]
+    assert c["dropped_listed"] == 3 and c["after_filters"] == 2
+    man = json.loads((tmp_path / "a" / "out" / "manifest_t16.json").read_text())
+    assert man["drop_rows"]["bare_id_entries"] == 1 and man["drop_rows"]["dropped_total"] == 3
+    assert man["drop_rows"]["per_source"] == {"teacher_old": 3}
+
+
+def test_drop_rows_repeatable_files_and_sha_from_another_build_does_not_match(tmp_path):
+    rows = [trace("a-x-000001", path=p, tag=str(p)) for p in (1, 2, 3)] + [trace("b-x-000002")]
+    sha1 = b.row_sha(norm_prompt(trace("a-x-000001", path=1, tag="1")))
+    other = b.row_sha(norm_prompt(trace("a-x-000001", path=2, tag="2"), variant="efficient_libs", sci_libs=True))
+    d1, d2 = tmp_path / "d1.txt", tmp_path / "d2.txt"
+    d1.write_text(f"a-x-000001\t{sha1}\na-x-000001\t{other}\n")  # the second sha is from another normalisation
+    d2.write_text("b-x-000002\n")
+    m = build(tmp_path / "a", {"teacher_old": rows}, drop_rows=[d1, d2])
+    got = out_rows(tmp_path / "a")
+    assert len(got) == 2 and sum(r["id"] == "a-x-000001" for r in got) == 2  # only path 1 dropped
+    assert m["per_source"]["teacher_old"]["dropped_listed"] == 2  # path 1 (sha) + b-x-000002 (bare id)
+    man = json.loads((tmp_path / "a" / "out" / "manifest_t16.json").read_text())
+    assert man["drop_rows"]["files"] == [str(d1), str(d2)]
+    assert man["drop_rows"]["id_sha_entries"] == 2 and man["drop_rows"]["bare_id_entries"] == 1
+
+
+def test_drop_rows_absent_by_default_output_identical(tmp_path):
+    rows = [trace("a-x-000001", path=p, tag=str(p)) for p in (1, 2, 3)] + [trace("b-x-000002")]
+    m0 = build(tmp_path / "plain", {"teacher_old": rows})
+    m1 = build(tmp_path / "empty", {"teacher_old": rows}, drop_rows=[])
+    assert "drop_rows" not in m0 and "drop_rows" not in m1
+    assert m0["per_source"]["teacher_old"].get("dropped_listed", 0) == 0
+    for fn in ("sft_final_t16.jsonl", "val_final_t16.jsonl", "manifest_t16.json"):
+        assert (tmp_path / "plain" / "out" / fn).read_bytes() == (tmp_path / "empty" / "out" / fn).read_bytes()
