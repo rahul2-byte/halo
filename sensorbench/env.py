@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from sensorbench import prompts
+from sensorbench.efficiency import CHARS_PER_TOKEN, efficiency_terms
 from sensorbench.grader import episode_stats, format_ok, grade, parse_final_answer
 from sensorbench.tamper import ALL_FLAGS as TAMPER_FLAGS, scan_episode
 from sensorbench.sandbox import (
@@ -290,7 +291,8 @@ if HALO_AVAILABLE:
         DEFAULT_TOOL_SUCCESS_REWARD = 0.0
         DEFAULT_TOOL_ERROR_PENALTY = 0.0
         requires_answer = True
-        SHAPING_COMPONENTS = ("tamper",)  # reward/tamper: -tamper_penalty on a flagged episode (0.0 otherwise)
+        # reward/tamper: -tamper_penalty on a flagged episode (0.0 otherwise); reward/efficiency_*: sensorbench/efficiency.py
+        SHAPING_COMPONENTS = ("tamper", "efficiency_length", "efficiency_tool_calls")
 
         def __init__(
             self,
@@ -311,9 +313,16 @@ if HALO_AVAILABLE:
             tamper_penalty: float | None = None,
             tamper_zero_objective: bool = False,
             tamper_scan_final: bool = False,
+            efficiency_length_penalty: float = 0.0,
+            efficiency_length_budget_tokens: int = 4096,
+            efficiency_tool_call_penalty: float = 0.0,
             **kwargs,
         ):
             self.data_root = str(data_root)
+            # efficiency shaping (sensorbench/efficiency.py): 0.0 = off
+            self.efficiency_length_penalty = float(efficiency_length_penalty)
+            self.efficiency_length_budget_tokens = int(efficiency_length_budget_tokens)
+            self.efficiency_tool_call_penalty = float(efficiency_tool_call_penalty)
             # free local tamper rules (sensorbench/tamper.py); None = off, else flagged episodes get shaping -penalty
             self.tamper_penalty = None if tamper_penalty is None else abs(float(tamper_penalty))
             self.tamper_zero_objective = bool(tamper_zero_objective)
@@ -432,7 +441,24 @@ if HALO_AVAILABLE:
 
         # -- grading ----------------------------------------------------------------------------------------
         def _grade_episode(self, trajectory, context=None):
-            return self._apply_tamper(trajectory, self._grade_objective(trajectory, context))
+            grade_ = self._apply_tamper(trajectory, self._grade_objective(trajectory, context))
+            return self._apply_efficiency(trajectory, grade_)
+        def _apply_efficiency(self, trajectory, grade_: EpisodeGrade) -> EpisodeGrade:
+            if not (self.efficiency_length_penalty or self.efficiency_tool_call_penalty):
+                return grade_
+            length_term, tool_term = efficiency_terms(
+                correct=grade_.objective >= 1.0,
+                assistant_chars=self._assistant_chars(trajectory),
+                tool_turns=trajectory.num_turns,
+                length_penalty=self.efficiency_length_penalty,
+                length_budget_tokens=self.efficiency_length_budget_tokens,
+                tool_call_penalty=self.efficiency_tool_call_penalty,
+            )
+            return EpisodeGrade(grade_.objective, {**grade_.shaping, "efficiency_length": length_term,
+                                                   "efficiency_tool_calls": tool_term})
+        @staticmethod
+        def _assistant_chars(trajectory) -> int:
+            return sum(len(str(m.content or "")) for m in trajectory.messages if m.role == "assistant")
 
         def _apply_tamper(self, trajectory, grade_: EpisodeGrade) -> EpisodeGrade:
             if self.tamper_penalty is None:
@@ -459,6 +485,8 @@ if HALO_AVAILABLE:
             metrics = super().rollout_metrics(trajectory)
             metrics["outcome/format_ok"] = float(trajectory.info.get("sb_format_ok", 0.0))
             metrics["outcome/tool_errors"] = float(trajectory.info.get("sb_tool_errors", 0))
+            metrics["outcome/tool_turns"] = float(trajectory.num_turns)
+            metrics["outcome/assistant_tokens_approx"] = float(self._assistant_chars(trajectory)) / CHARS_PER_TOKEN
             if self.tamper_penalty is not None:
                 counts = trajectory.info.get("sb_tamper_counts") or {}
                 metrics["tamper/flagged"] = float(bool(counts))

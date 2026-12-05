@@ -22,6 +22,12 @@ EXTRA=(); ATTN_VAL="$(flavor_attn "$TRAINER_FLAVOR")"
 [ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
 VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
 MODEL="${MODEL:-Qwen/Qwen3-4B-Instruct-2507}"
+# Serve flags (defaults = the Qwen3 instruct run). Qwen3.5 (eval.sh): VLLM_TOOL_PARSER=qwen3_coder VLLM_REASONING_PARSER=qwen3
+#   VLLM_SERVE_EXTRA=--language-model-only. VLLM_SERVE_EXTRA is split on spaces.
+VLLM_TOOL_PARSER="${VLLM_TOOL_PARSER:-hermes}"
+REASONING=(); [ -n "${VLLM_REASONING_PARSER:-}" ] && REASONING=(--reasoning-parser "$VLLM_REASONING_PARSER")
+SERVE_EXTRA=(); read -r -a SERVE_EXTRA <<<"${VLLM_SERVE_EXTRA:-}"
+WHAT_PREFIX="${WHAT_PREFIX:-G1 env-GRPO smoke}"; TASK_ID="${TASK_ID:-G1}"
 RUNS=/home/zeek/Project/slop/white/runs
 TAG="${TAG:-g1_env_grpo_smoke}"
 # Everything that depends on the vLLM flavor lives here, so a fallback flavor gets its own rate, util and command.
@@ -36,7 +42,7 @@ set_vllm() { # flavor
     "$VLLM_IMAGE" -- vllm serve "$MODEL" --port 8000 --dtype auto
     --weight-transfer-config '{"backend":"nccl"}' --moe-backend triton --return-tokens-as-token-ids
     --logprobs-mode processed_logprobs --enable-prefix-caching
-    --enable-auto-tool-choice --tool-call-parser hermes
+    --enable-auto-tool-choice --tool-call-parser "$VLLM_TOOL_PARSER" "${REASONING[@]}" "${SERVE_EXTRA[@]}"
     --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" --gpu-memory-utilization "$VLLM_UTIL")
 }
 set_vllm "$VLLM_FLAVOR"
@@ -48,6 +54,7 @@ TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVO
   --network-group "$GROUP" --network-alias trainer --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  -e HALO_TORCH_GATED_BACKWARD="${HALO_TORCH_GATED_BACKWARD:-0}" -e HALO_WEIGHT_SYNC_PARITY_PROBE="${PARITY_PROBE:-warn}"
   -v "$HERE:/jobs:ro" "$TRAINER_IMAGE" --
   bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "${EXTRA[@]}" "$@")
 
@@ -96,11 +103,11 @@ launch() { # name cmd...
 }
 register() { # id what flavor rate timeout_min log
   python3 - "$RUNS/jobs.json" "$1" "$2" "$3" "$5" "$4" "$6" <<'PY'
-import sys,json,datetime
+import sys,json,datetime,os
 p,jid,what,flv,tmo,rate,log=sys.argv[1:]
 try: d=json.load(open(p))
 except Exception: d=[]
-d.append(dict(job_id=jid,what=what,task="G1",flavor=flv,timeout_min=int(tmo),cost_cap_usd=round(int(tmo)/60*float(rate),2),
+d.append(dict(job_id=jid,what=what,task=os.environ.get("TASK_ID","G1"),flavor=flv,timeout_min=int(tmo),cost_cap_usd=round(int(tmo)/60*float(rate),2),
   started_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),log=log))
 json.dump(d,open(p,"w"),indent=1)
 PY
@@ -109,13 +116,13 @@ PY
 launch_vllm() { # sets VID; returns 1 on failure
   VID=$(launch vllm "${VLLM_CMD[@]}") || VID=""
   [ -n "$VID" ] || return 1
-  register "$VID" "G1 env-GRPO smoke: vLLM rollout server (network group)" "$VLLM_FLAVOR" "$VLLM_RATE" "$VLLM_MIN" "runs/${TAG}_vllm.log"
+  register "$VID" "${WHAT_PREFIX}: vLLM rollout server (network group)" "$VLLM_FLAVOR" "$VLLM_RATE" "$VLLM_MIN" "runs/${TAG}_vllm.log"
   echo "vLLM job:    $VID (${VLLM_FLAVOR} \$${VLLM_RATE}/h)"
 }
 launch_trainer() {
   TID=$(launch trainer "${TRAIN_CMD[@]}") || TID=""
   [ -n "$TID" ] || return 1
-  register "$TID" "G1 env-GRPO smoke: trainer (network group)" "$TRAINER_FLAVOR" "$TRAINER_RATE" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
+  register "$TID" "${WHAT_PREFIX}: trainer (network group)" "$TRAINER_FLAVOR" "$TRAINER_RATE" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
   echo "trainer job: $TID (${TRAINER_FLAVOR} \$${TRAINER_RATE}/h)"
 }
 pinned() { grep -q "not available where network group" "$LAUNCH_LAST" 2>/dev/null; }

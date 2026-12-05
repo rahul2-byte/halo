@@ -298,7 +298,10 @@ def _():
             assert e.final_answer_on_limit == bool(_kw.get("final_answer_on_limit", False))
             assert e.stateful_sandbox == bool(_kw.get("stateful_sandbox", False))
             _desc = e.get_tools_schema()[0]["function"]["description"]
-            assert _desc == (_sbp.TOOL_DESCRIPTION_STATEFUL if e.stateful_sandbox else _sbp.TOOL_DESCRIPTION)
+            _want_desc = (_sbp.TOOL_DESCRIPTION_STATEFUL_V2 if _kw.get("sci_libs") else
+                          _sbp.TOOL_DESCRIPTION_STATEFUL if e.stateful_sandbox else _sbp.TOOL_DESCRIPTION)
+            assert _desc == _want_desc, "tool description does not match stateful/sci_libs options"
+            assert e.sci_libs == bool(_kw.get("sci_libs", False))
             print("  sensorbench env matches yaml options: max_turns", e.max_turns, "| reminder", e.turn_reminder,
                   "| forced final", e.final_answer_on_limit, "| stateful", e.stateful_sandbox)
         mod.verify_rollout_template(async_cfg, e, tok, ())  # thinking-off template, effort levels, carried reasoning
