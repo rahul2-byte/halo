@@ -124,6 +124,16 @@ vllm_serve_extra_flags() {
   [ ${#words[@]} -eq 0 ] || printf '%s\n' "${words[@]}"
 }
 
+# keep_reasoning_flags -> prints --keep_reasoning when earlier turns' reasoning goes back into the context. Default:
+# on whenever a reasoning parser is active (interleaved-thinking models such as Qwen3.5). SB_KEEP_REASONING=1 / 0
+# forces it on / off. Instruct runs have no reasoning parser, so they print nothing and stay unchanged.
+keep_reasoning_flags() {
+  local keep="${SB_KEEP_REASONING:-}"
+  [ -n "$keep" ] || { [ -n "${VLLM_REASONING_PARSER:-}" ] && keep=1; }
+  [ "$keep" = 1 ] && printf '%s\n' --keep_reasoning
+  return 0
+}
+
 # write_sweep_summary OUT "name:rc" ... -> writes OUT/sweep_summary.json and prints SWEEP_RESULT_JSON: (rc "skip" = not run)
 write_sweep_summary() {
   local out="$1"; shift
@@ -179,6 +189,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
+if [ -n "$(keep_reasoning_flags)" ]; then EXTRA+=(--keep_reasoning); fi
 [ -z "$ITEMS_TAR_ARG" ] || [ "$SPLIT_GIVEN" = 1 ] || SPLIT=train   # a prepared set without --split is evaluated as train items
 case "$SPLIT" in eval|fresh|eval_v1|fresh_v1|unseen|train|train_real|eval_real|heldout_real) ;; *) echo "unknown --split $SPLIT" >&2; exit 2;; esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; cd "$ROOT"

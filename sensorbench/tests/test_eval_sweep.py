@@ -107,6 +107,20 @@ def test_vllm_tool_parser_and_serve_extra_flags():
     assert r.stdout.split() == ["--language-model-only", "--max-num-seqs", "128"]
 
 
+def test_keep_reasoning_default_follows_reasoning_parser():
+    # instruct runs (no reasoning parser): nothing, unchanged
+    r = _bash("keep_reasoning_flags", SB_KEEP_REASONING="", VLLM_REASONING_PARSER="")
+    assert r.returncode == 0 and r.stdout == ""
+    # reasoning parser active: on by default
+    r = _bash("keep_reasoning_flags", SB_KEEP_REASONING="", VLLM_REASONING_PARSER="qwen3")
+    assert r.stdout.split() == ["--keep_reasoning"]
+    # explicit override wins in both directions
+    r = _bash("keep_reasoning_flags", SB_KEEP_REASONING="0", VLLM_REASONING_PARSER="qwen3")
+    assert r.returncode == 0 and r.stdout == ""
+    r = _bash("keep_reasoning_flags", SB_KEEP_REASONING="1", VLLM_REASONING_PARSER="")
+    assert r.stdout.split() == ["--keep_reasoning"]
+
+
 def test_upload_prefix_is_split():
     import importlib.util
     spec = importlib.util.spec_from_file_location("upload_run", EVAL_SH.parent / "hf_jobs" / "upload_run.py")

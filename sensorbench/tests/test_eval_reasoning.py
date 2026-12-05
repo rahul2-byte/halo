@@ -124,3 +124,28 @@ def test_enable_thinking_switch_reaches_the_request(tmp_path, monkeypatch, flag,
         assert extra is None  # unset: the chat template decides, the request is unchanged
     else:
         assert extra == {"chat_template_kwargs": {"enable_thinking": sent}}
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_keep_reasoning_carries_turn_reasoning_into_next_request(tmp_path, monkeypatch, keep):
+    import shutil
+    items = [json.loads(l) for l in (FIX / "items.jsonl").read_text().splitlines()][:1]
+    shutil.copytree(FIX / "files", tmp_path / "files")
+    q = items[0]["prompt"]
+    script = {q: [
+        _resp(calls=[CODE], tokens=100, reasoning_tokens=60, reasoning_content="step one: run the code"),
+        _resp('FINAL_ANSWER: {"value": 3, "unit": null}', tokens=40, reasoning_tokens=25, reasoning_content="answer now"),
+    ]}
+    client = FakeClient(script)
+    monkeypatch.setattr(re_, "make_sandbox", lambda *_a, **_k: SubprocessBackend())
+    openai = pytest.importorskip("openai")
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **_k: client)
+    records, trajs = asyncio.run(re_.run_all(_args(tmp_path, keep_reasoning=keep), items, SubprocessBackend()))
+    assert records[0]["objective"] == 1.0  # grading is the same either way
+    second = client.requests[1]["messages"]
+    turn1 = [m for m in second if m["role"] == "assistant"]
+    assert len(turn1) == 1 and turn1[0].get("tool_calls")
+    if keep:
+        assert turn1[0]["reasoning_content"] == "step one: run the code"
+    else:
+        assert "reasoning_content" not in turn1[0]

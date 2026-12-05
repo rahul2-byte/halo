@@ -166,6 +166,7 @@ def run_episode(
     turn_reminder: bool = False,
     final_answer_on_limit: bool = False,
     sci_libs: bool = False,
+    keep_reasoning: bool = False,
 ) -> EpisodeResult:
     messages: list[dict] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": item["prompt"]}]
     tools = tool_schema(stateful, sci_libs)
@@ -181,6 +182,8 @@ def run_episode(
             amsg = {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
             if reply.get("reasoning"):  # thinking teachers: chain of thought kept apart from the visible content
                 amsg["reasoning"] = reply["reasoning"]
+            if keep_reasoning and reply.get("reasoning_content"):  # interleaved thinking: sent back in later turns
+                amsg["reasoning_content"] = reply["reasoning_content"]
             messages.append(amsg)
             if not calls:
                 completed = True

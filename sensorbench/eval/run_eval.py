@@ -104,15 +104,20 @@ def add_turn_reminders(messages: list[dict], max_turns: int, forced_final: bool 
     return out
 
 
-def assistant_to_dict(msg: Any) -> dict:
-    # reasoning_content (thinking models under vLLM's --reasoning-parser) is deliberately NOT copied:
-    # the reasoning stays hidden — it is never sent back in later turns' context and never graded;
-    # only the visible content and the hermes-parsed tool calls enter the conversation.
+def assistant_to_dict(msg: Any, keep_reasoning: bool = False) -> dict:
+    # Default: reasoning_content is NOT copied; the reasoning stays hidden and is never sent back in later turns.
+    # keep_reasoning (Qwen3.5 interleaved thinking: its chat template renders <think> for every assistant turn after
+    # the last user turn, as the SFT data does) carries each turn's reasoning_content back into the context.
+    # Grading reads only content and tool calls either way.
     calls = []
     for tc in getattr(msg, "tool_calls", None) or []:
         calls.append({"id": tc.id, "type": "function",
                       "function": {"name": tc.function.name, "arguments": tc.function.arguments}})
-    return {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
+    out = {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
+    reasoning = getattr(msg, "reasoning_content", None)
+    if keep_reasoning and reasoning:
+        out["reasoning_content"] = reasoning
+    return out
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -213,7 +218,7 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
                 state["reasoning_tokens"] += rtok
                 state["reasoning"].append(rtok)
                 state["finish"].append(getattr(resp.choices[0], "finish_reason", None))
-                return assistant_to_dict(resp.choices[0].message)
+                return assistant_to_dict(resp.choices[0].message, keep_reasoning=getattr(args, "keep_reasoning", False))
             except Exception as exc:  # noqa: BLE001
                 text = str(exc).lower()
                 if getattr(exc, "status_code", None) == 400 and (
@@ -234,7 +239,8 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
     try:
         res = await loop.run_in_executor(pool, lambda: run_episode(
             policy, item, sandbox, args.data_root, system_prompt=system_prompt, max_turns=args.max_turns,
-            stateful=getattr(args, "stateful_sandbox", False), sci_libs=getattr(args, "sci_libs", False)))
+            stateful=getattr(args, "stateful_sandbox", False), sci_libs=getattr(args, "sci_libs", False),
+            keep_reasoning=getattr(args, "keep_reasoning", False)))
         messages, objective, completed, stats = res.messages, res.objective, res.completed, res.stats
         if force_final and not completed:
             messages = list(messages) + [{"role": "user", "content": prompts.FORCE_FINAL_MESSAGE}]
@@ -386,6 +392,8 @@ def main(argv=None) -> dict:
     ap.add_argument("--deadline_s", type=float, default=6600, help="stop starting/continuing episodes after this many "
                     "seconds and write partial results (competition cap is 2 h = 7200 s); 0 disables")
     ap.add_argument("--max_api_fail_rate", type=float, default=0.2, help="exit non-zero above this API-failure fraction")
+    ap.add_argument("--keep_reasoning", action="store_true",
+                    help="send each earlier assistant turn's reasoning_content back in later requests (interleaved thinking)")
     ap.add_argument("--enable_thinking", choices=("on", "off"), default=None,
                     help="hybrid-thinking switch sent as chat_template_kwargs.enable_thinking (unset = chat template default)")
     args = ap.parse_args(argv)

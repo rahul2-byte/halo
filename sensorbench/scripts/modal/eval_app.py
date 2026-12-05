@@ -110,7 +110,8 @@ def main():
     eval_args = shlex.split(os.environ.get("EVAL_ARGS", ""))
     env = {"HF_TOKEN": os.environ["HF_TOKEN"], "CODE_REPO": os.environ.get("CODE_REPO", "rahulsingh22/sensorbench-code")}
     for k in ("LORA_ADAPTERS", "EVAL_VARIANTS", "SKIP_BASE", "RUN_MODELS", "ITEMS_TAR", "DATA_REPO", "EVAL_DEADLINE_S",
-              "VLLM_REASONING_PARSER", "VLLM_TOOL_PARSER", "VLLM_SERVE_EXTRA", "VLLM_MAX_MODEL_LEN", "GPU_UTIL"):
+              "VLLM_REASONING_PARSER", "VLLM_TOOL_PARSER", "VLLM_SERVE_EXTRA", "SB_KEEP_REASONING", "VLLM_MAX_MODEL_LEN",
+              "GPU_UTIL"):
         if os.environ.get(k):
             env[k] = os.environ[k]
     if env.get("ITEMS_TAR") and "DATA_REPO" not in env:
