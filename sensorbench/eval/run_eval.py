@@ -202,6 +202,9 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         for attempt in range(args.retries + 1):
             try:
                 kw = {"tools": tools} if tools else {}
+                thinking = getattr(args, "enable_thinking", None)
+                if thinking is not None:
+                    kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": thinking == "on"}}
                 resp = await client.chat.completions.create(
                     model=args.model, messages=messages, seed=seed * 100_003 + idx,
                     timeout=args.request_timeout, **kw, **sampling)
@@ -383,6 +386,8 @@ def main(argv=None) -> dict:
     ap.add_argument("--deadline_s", type=float, default=6600, help="stop starting/continuing episodes after this many "
                     "seconds and write partial results (competition cap is 2 h = 7200 s); 0 disables")
     ap.add_argument("--max_api_fail_rate", type=float, default=0.2, help="exit non-zero above this API-failure fraction")
+    ap.add_argument("--enable_thinking", choices=("on", "off"), default=None,
+                    help="hybrid-thinking switch sent as chat_template_kwargs.enable_thinking (unset = chat template default)")
     args = ap.parse_args(argv)
     args.seeds_list = [int(s) for s in args.seeds.split(",") if s.strip()]
 

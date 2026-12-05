@@ -3,7 +3,7 @@
 Launched by eval_modal.sh (do not run by hand). Config comes from env vars read at launch time:
   MODEL, EVAL_ARGS (shell-quoted string), GPU (L40S|A100-80GB|H100), TIMEOUT_MIN (required),
   LORA_ADAPTERS, EVAL_VARIANTS, SKIP_BASE, RUN_MODELS, ITEMS_TAR, DATA_REPO, EVAL_DEADLINE_S, CODE_REPO,
-  VLLM_REASONING_PARSER, VLLM_MAX_MODEL_LEN, GPU_UTIL (thinking models: reasoning parser + context length).
+  VLLM_REASONING_PARSER, VLLM_TOOL_PARSER, VLLM_SERVE_EXTRA, VLLM_MAX_MODEL_LEN, GPU_UTIL (model-specific serve settings).
 HF_TOKEN is passed to the function as a call argument over Modal's encrypted channel (never written to disk or printed).
 The container stdout is the log; the RESULT_JSON / SWEEP_RESULT_JSON line is also returned and printed locally.
 """
@@ -110,7 +110,7 @@ def main():
     eval_args = shlex.split(os.environ.get("EVAL_ARGS", ""))
     env = {"HF_TOKEN": os.environ["HF_TOKEN"], "CODE_REPO": os.environ.get("CODE_REPO", "rahulsingh22/sensorbench-code")}
     for k in ("LORA_ADAPTERS", "EVAL_VARIANTS", "SKIP_BASE", "RUN_MODELS", "ITEMS_TAR", "DATA_REPO", "EVAL_DEADLINE_S",
-              "VLLM_REASONING_PARSER", "VLLM_MAX_MODEL_LEN", "GPU_UTIL"):
+              "VLLM_REASONING_PARSER", "VLLM_TOOL_PARSER", "VLLM_SERVE_EXTRA", "VLLM_MAX_MODEL_LEN", "GPU_UTIL"):
         if os.environ.get(k):
             env[k] = os.environ[k]
     if env.get("ITEMS_TAR") and "DATA_REPO" not in env:

@@ -106,3 +106,21 @@ def test_end_to_end_reasoning_accounted_but_never_resent(tmp_path, monkeypatch):
     assert client.requests[1]["max_tokens"] == 8192
     s = re_.aggregate(records)
     assert s["avg_reasoning_tokens"] == 85 and s["avg_completion_tokens"] == 140
+
+
+@pytest.mark.parametrize("flag, sent", [(None, None), ("on", True), ("off", False)])
+def test_enable_thinking_switch_reaches_the_request(tmp_path, monkeypatch, flag, sent):
+    import shutil
+    items = [json.loads(l) for l in (FIX / "items.jsonl").read_text().splitlines()][:1]
+    shutil.copytree(FIX / "files", tmp_path / "files")
+    script = {items[0]["prompt"]: [_resp('FINAL_ANSWER: {"value": 3, "unit": null}')]}
+    client = FakeClient(script)
+    monkeypatch.setattr(re_, "make_sandbox", lambda *_a, **_k: SubprocessBackend())
+    openai = pytest.importorskip("openai")
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **_k: client)
+    asyncio.run(re_.run_all(_args(tmp_path, enable_thinking=flag), items, SubprocessBackend()))
+    extra = client.requests[0].get("extra_body")
+    if sent is None:
+        assert extra is None  # unset: the chat template decides, the request is unchanged
+    else:
+        assert extra == {"chat_template_kwargs": {"enable_thinking": sent}}

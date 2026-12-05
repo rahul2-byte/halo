@@ -94,6 +94,19 @@ def test_vllm_reasoning_flags():
     assert r.stdout.split() == ["--reasoning-parser", "deepseek_r1"]
 
 
+def test_vllm_tool_parser_and_serve_extra_flags():
+    # default stays hermes (instruct and Qwen3-Thinking runs are unchanged)
+    r = _bash("vllm_tool_parser_flags")
+    assert r.returncode == 0 and r.stdout.split() == ["--tool-call-parser", "hermes"]
+    r = _bash("vllm_tool_parser_flags", VLLM_TOOL_PARSER="qwen3_coder")
+    assert r.stdout.split() == ["--tool-call-parser", "qwen3_coder"]
+    # extra serve flags: one word per line, unset = nothing
+    r = _bash("vllm_serve_extra_flags")
+    assert r.returncode == 0 and r.stdout == ""
+    r = _bash("vllm_serve_extra_flags", VLLM_SERVE_EXTRA="--language-model-only  --max-num-seqs 128")
+    assert r.stdout.split() == ["--language-model-only", "--max-num-seqs", "128"]
+
+
 def test_upload_prefix_is_split():
     import importlib.util
     spec = importlib.util.spec_from_file_location("upload_run", EVAL_SH.parent / "hf_jobs" / "upload_run.py")

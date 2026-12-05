@@ -110,6 +110,20 @@ vllm_reasoning_flags() {
   printf '%s\n' --reasoning-parser "$p"
 }
 
+# vllm_tool_parser_flags -> prints the tool-call parser flag. VLLM_TOOL_PARSER defaults to hermes (every instruct and
+# Qwen3-Thinking run). Qwen3.5's model card names qwen3_coder, so its runs set VLLM_TOOL_PARSER=qwen3_coder.
+vllm_tool_parser_flags() {
+  printf '%s\n' --tool-call-parser "${VLLM_TOOL_PARSER:-hermes}"
+}
+
+# vllm_serve_extra_flags -> prints each word of VLLM_SERVE_EXTRA (extra vllm serve flags, space-separated, e.g.
+# --language-model-only for a text-only run of a vision-language checkpoint). Unset = no words, serve line unchanged.
+vllm_serve_extra_flags() {
+  local words=()
+  read -r -a words <<<"${VLLM_SERVE_EXTRA:-}"
+  [ ${#words[@]} -eq 0 ] || printf '%s\n' "${words[@]}"
+}
+
 # write_sweep_summary OUT "name:rc" ... -> writes OUT/sweep_summary.json and prints SWEEP_RESULT_JSON: (rc "skip" = not run)
 write_sweep_summary() {
   local out="$1"; shift
@@ -161,6 +175,7 @@ while [ $# -gt 0 ]; do
     --offset) OFFSET="$2"; EXTRA+=(--offset "$2"); shift 2;; --templates) TEMPLATES="$2"; EXTRA+=(--templates "$2"); shift 2;;
     --items_tar) ITEMS_TAR_ARG="$2"; shift 2;;
     --sandbox) EXTRA+=(--sandbox "$2"); shift 2;; --concurrency) EXTRA+=(--concurrency "$2"); shift 2;;
+    --enable_thinking) EXTRA+=(--enable_thinking "$2"); shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
@@ -245,10 +260,13 @@ else
     echo "[eval.sh] reasoning parser ${REASONING_FLAGS[*]}; choices supported by this vLLM build:"
     vllm serve --help 2>&1 | grep -i -A8 'reasoning.parser' || true
   fi
+  mapfile -t TOOL_FLAGS < <(vllm_tool_parser_flags)
+  mapfile -t SERVE_EXTRA < <(vllm_serve_extra_flags)
   echo "[eval.sh] serving $MODEL${LORA_ARGS[0]:+ with LoRA ${LORA_ARGS[*]}} (log: $VLLM_LOG)"
   setsid vllm serve "$MODEL" --port "$PORT" --served-model-name "$MODEL" --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" \
-    --enable-auto-tool-choice --tool-call-parser hermes --gpu-memory-utilization "${GPU_UTIL:-0.85}" \
+    --enable-auto-tool-choice ${TOOL_FLAGS[@]+"${TOOL_FLAGS[@]}"} --gpu-memory-utilization "${GPU_UTIL:-0.85}" \
     ${REASONING_FLAGS[@]+"${REASONING_FLAGS[@]}"} \
+    ${SERVE_EXTRA[@]+"${SERVE_EXTRA[@]}"} \
     ${VLLM_LORA_FLAGS[@]+"${VLLM_LORA_FLAGS[@]}"} >"$VLLM_LOG" 2>&1 &
   VPID=$!
   for i in $(seq 1 240); do   # up to 20 min
