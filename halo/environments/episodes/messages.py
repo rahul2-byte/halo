@@ -138,11 +138,12 @@ class Message:
 
 
 def engine_view(messages: Sequence[Message], carry_reasoning: bool) -> list[Message]:
-    """Every message's visible text and, with ``carry_reasoning``, the last assistant turn's reasoning, so a request
-    grows by at most one turn's reasoning. The rollout observation and the trainer's re-render both use this."""
-    last = max((i for i, m in enumerate(messages) if m.role == "assistant"), default=None)
+    """Every message's visible text and, with ``carry_reasoning``, the reasoning of every assistant turn after the last
+    user message: the tool loop of the current request (interleaved thinking, as Qwen3.5's template and the eval keep it).
+    Earlier user turns' reasoning is dropped. The rollout observation and the trainer's re-render both use this."""
+    last_user = max((i for i, m in enumerate(messages) if m.role == "user"), default=-1)
     return [
-        m if m.thinking is None or (carry_reasoning and i == last) else replace(m, thinking=None)
+        m if m.thinking is None or (carry_reasoning and i > last_user) else replace(m, thinking=None)
         for i, m in enumerate(messages)
     ]
 

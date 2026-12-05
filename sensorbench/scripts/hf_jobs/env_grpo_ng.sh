@@ -21,7 +21,9 @@ EXTRA=(); ATTN_VAL="$(flavor_attn "$TRAINER_FLAVOR")"
 [ -z "$ATTN_VAL" ] || EXTRA+=(--attn_implementation="$ATTN_VAL")
 [ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
 VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
-MODEL="${MODEL:-Qwen/Qwen3-4B-Instruct-2507}"
+# One source for the start model: the config's model_name_or_path (vLLM serves it, the trainer loads it).
+MODEL="$(grep -m1 "^model_name_or_path:" "$CFG" | sed "s/^model_name_or_path: *//; s/ *#.*//")"
+[ -n "$MODEL" ] || { echo "no model_name_or_path in $CFG" >&2; exit 1; }
 # Serve flags (defaults = the Qwen3 instruct run). Qwen3.5 (eval.sh): VLLM_TOOL_PARSER=qwen3_coder VLLM_REASONING_PARSER=qwen3
 #   VLLM_SERVE_EXTRA=--language-model-only. VLLM_SERVE_EXTRA is split on spaces.
 VLLM_TOOL_PARSER="${VLLM_TOOL_PARSER:-hermes}"

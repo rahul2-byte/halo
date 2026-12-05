@@ -7,8 +7,9 @@
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 CFG="${1:-examples/grpo/environmental/sensorbench/qwen3-4b-sensorbench-smoke.yaml}"; shift || true
+MODEL="$(grep -m1 "^model_name_or_path:" "$REPO_ROOT/$CFG" | sed "s/^model_name_or_path: *//; s/ *#.*//")"  # the config is the only source
 NG_ENV=(); if [ "${NG:-0}" = 1 ]; then
-  NG_ENV=(-e SB_NETWORK_GROUP=1 -e SERVED_MODEL="${MODEL:-Qwen/Qwen3-4B-Instruct-2507}" -e VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}")
+  NG_ENV=(-e SB_NETWORK_GROUP=1 -e SERVED_MODEL="$MODEL" -e VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}")
   set -- --rollout_server_url=http://ng-vllm:8000 "$@"
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then echo "cfg=$CFG extra args: $* env: ${NG_ENV[*]:-}"; exit 0; fi

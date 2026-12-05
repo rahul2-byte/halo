@@ -15,6 +15,7 @@ from halo.configs.grpo_environmental import AsyncRolloutConfig, EnvironmentalGRP
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.parser import HaloArgumentParser
 from halo.configs.script_arguments import ModelArguments
+from halo.config_validation import reject_unsupported_args
 
 sys.argv = ["environmental.py", *sys.argv[1:]]
 parser = HaloArgumentParser((EnvironmentalGRPOScriptArguments, EnvironmentConfig, AsyncRolloutConfig, GRPOConfig, ModelArguments, ParallelismArguments))
@@ -28,6 +29,12 @@ for _k in ("bf16", "fp16", "tf32", "bf16_full_eval", "fp16_full_eval", "torch_co
 values["use_cpu"] = True
 out = parser.parse_dict(values)
 args, env, async_cfg, grpo, model_args = out[0], out[1], out[2], out[3], out[4]
+# The refusals scripts/training/grpo/environmental.py makes after parsing; the same helper and message, so a field the
+# trainer rejects fails here too (text_only_model did pass this check before).
+reject_unsupported_args("Environmental GRPO", text_only_model=model_args.text_only_model)
+if grpo.max_completion_length not in (GRPOConfig.max_completion_length, async_cfg.rollout_max_tokens):
+    raise SystemExit(f"max_completion_length={grpo.max_completion_length} is not a knob under Environmental GRPO "
+                     f"(each turn uses rollout_max_tokens={async_cfg.rollout_max_tokens})")
 print("CONFIG OK")
 for k in ("seed", "push_to_hub", "hub_model_id", "hub_private_repo", "save_strategy", "save_steps", "max_steps", "num_generations",
           "per_device_train_batch_size", "gradient_accumulation_steps", "report_to"):
