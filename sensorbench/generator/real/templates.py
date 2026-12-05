@@ -130,12 +130,12 @@ def t_temp_join_corr(tpl, rng, split):
         return None
     b = sl.params["buildings"][0]
     p = {"file": "electricity_readings.csv", "wfile": "weather.csv", "building": b, "tol_h": 2}
-    q = (f"`weather.csv` has one row per hour of site weather (columns: {_cols(sl.files, 'weather.csv')}; "
-         f"airTemperature in degrees Celsius), same local time as the meter file; some rows have an empty "
-         f"airTemperature cell. Join each non-missing reading of building {b} to the most recent row of "
-         f"`weather.csv` at or before its timestamp (a row with an empty airTemperature cell still counts as the "
-         f"most recent observation — accepting it only if that row is at most 2 hours older. Drop readings with no "
-         f"weather row within 2 hours, and drop joined rows whose airTemperature is empty. What is the Pearson "
+    q = (f"`weather.csv` has hourly site weather (columns: {_cols(sl.files, 'weather.csv')}; airTemperature in "
+         f"degrees Celsius), same local time as the meter file. Some hours are missing entirely (no row for that "
+         f"hour), and some rows have an empty airTemperature cell. Join each non-missing reading of building {b} "
+         f"to the most recent row of `weather.csv` at or before its timestamp. A row with an empty airTemperature "
+         f"cell still counts as the most recent row. Accept the join only if that row is at most 2 hours older; "
+         f"otherwise drop the reading. Then drop the joined rows whose airTemperature is empty. What is the Pearson "
          f"correlation between the building's electricity_kwh and airTemperature over the remaining joined rows? "
          f"Round to 3 decimals.")
     return _finish(tpl, sl, sl.files, p, _bdg2_prompt(sl.files, q), "bdg2")
