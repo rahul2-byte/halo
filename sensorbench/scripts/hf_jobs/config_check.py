@@ -16,6 +16,9 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.parser import HaloArgumentParser
 from halo.configs.script_arguments import ModelArguments
 from halo.config_validation import reject_unsupported_args
+import torch
+from peft import LoraConfig, get_peft_model
+from transformers import AutoConfig, AutoModelForCausalLM
 
 sys.argv = ["environmental.py", *sys.argv[1:]]
 parser = HaloArgumentParser((EnvironmentalGRPOScriptArguments, EnvironmentConfig, AsyncRolloutConfig, GRPOConfig, ModelArguments, ParallelismArguments))
@@ -32,6 +35,22 @@ args, env, async_cfg, grpo, model_args = out[0], out[1], out[2], out[3], out[4]
 # The refusals scripts/training/grpo/environmental.py makes after parsing; the same helper and message, so a field the
 # trainer rejects fails here too (text_only_model did pass this check before).
 reject_unsupported_args("Environmental GRPO", text_only_model=args.text_only_model)
+# LoRA is mandatory for every training run (project rule): the resolved config must turn it on with r=64, alpha=128.
+if not model_args.use_peft or model_args.lora_r != 64 or model_args.lora_alpha != 128:
+    raise SystemExit(f"LoRA required: use_peft={model_args.use_peft} lora_r={model_args.lora_r} "
+                     f"lora_alpha={model_args.lora_alpha} (need use_peft true, r 64, alpha 128)")
+print("  RESOLVED LoRA: use_peft =", model_args.use_peft, "| r =", model_args.lora_r, "| alpha =", model_args.lora_alpha,
+      "| target_modules =", sorted(model_args.lora_target_modules))
+# Dry run on the meta device (no weights loaded): count the parameters the trainer would train.
+with torch.device("meta"):
+    _base = AutoModelForCausalLM.from_config(AutoConfig.from_pretrained(model_args.model_name_or_path))
+_total = sum(p.numel() for p in _base.parameters())
+_peft = get_peft_model(_base, LoraConfig(r=model_args.lora_r, lora_alpha=model_args.lora_alpha,
+                                         target_modules=list(model_args.lora_target_modules), task_type="CAUSAL_LM"))
+_train = sum(p.numel() for p in _peft.parameters() if p.requires_grad)
+print(f"  LoRA DRY RUN trainable params: {_train:,} of {_total:,} total ({100 * _train / _total:.2f}%)")
+if not 0.005 < _train / _total < 0.05:
+    raise SystemExit("trainable fraction outside 0.5%-5%: LoRA is not confining training to the adapters")
 if grpo.max_completion_length not in (GRPOConfig.max_completion_length, async_cfg.rollout_max_tokens):
     raise SystemExit(f"max_completion_length={grpo.max_completion_length} is not a knob under Environmental GRPO "
                      f"(each turn uses rollout_max_tokens={async_cfg.rollout_max_tokens})")
