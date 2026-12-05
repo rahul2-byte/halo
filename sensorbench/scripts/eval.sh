@@ -287,6 +287,11 @@ else
   done
   curl -sf "http://localhost:$PORT/health" >/dev/null || { echo "[eval.sh] vLLM never became healthy"; tail -40 "$VLLM_LOG"; exit 1; }
   echo "[eval.sh] vLLM healthy"
+  # with LoRA adapters, abort unless vLLM's log shows every adapter module loaded; the full log goes to stdout
+  if [ ${#LORA_NAMES[@]} -gt 0 ]; then
+    bash "$(dirname "${BASH_SOURCE[0]}")/check_vllm_lora.sh" "$VLLM_LOG" || { echo "[eval.sh] aborting: vLLM did not load every LoRA module"; exit 1; }
+  fi
+  echo "[eval.sh] ---- vLLM log begin ($VLLM_LOG) ----"; cat "$VLLM_LOG"; echo "[eval.sh] ---- vLLM log end ----"
 fi
 
 if [ ${#LORA_NAMES[@]} -gt 0 ] || [ -n "${EVAL_VARIANTS:-}" ]; then
