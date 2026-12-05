@@ -15,16 +15,18 @@ def tc(i):
     return {"id": f"c{i}", "type": "function", "function": {"name": "run_python", "arguments": "{}"}}
 
 
-def trace(i, n=2, template="t.ok", path=None, forced=False, tag=""):
-    """A teacher trace row (default system prompt, stateful tool, stale t16 reminder lines)."""
+def trace(i, n=2, template="t.ok", path=None, forced=False, tag="", remind=15, **extra):
+    """A teacher trace row (default system prompt, stateful tool, stale reminder lines `remind - k`)."""
     msgs = [{"role": "system", "content": prompts.SYSTEM_PROMPT}, {"role": "user", "content": f"q {i}"}]
     for k in range(n):
         msgs.append({"role": "assistant", "content": f"step{k}{tag}", "tool_calls": [tc(k)]})
-        msgs.append({"role": "tool", "tool_call_id": f"c{k}", "name": "run_python", "content": f"out{k}\n[tool calls left: {15 - k}]"})
+        msgs.append({"role": "tool", "tool_call_id": f"c{k}", "name": "run_python", "content": f"out{k}\n[tool calls left: {remind - k}]"})
     if forced:
         msgs.append({"role": "user", "content": prompts.FORCE_FINAL_MESSAGE})
     msgs.append({"role": "assistant", "content": 'FINAL_ANSWER: {"value": 1, "unit": null}'})
-    r = {"prompt": msgs, "tools": tool_schema(True), "id": i, "template": template, "family": "f", "tier": "easy", "generated_with": "m"}
+    r = {"prompt": msgs, "tools": tool_schema(True), "id": i, "template": template, "family": "f", "tier": "easy",
+         "generated_with": "m", "schema_id": "gen"}
+    r.update(extra)
     if path is not None:
         r["path_index"] = str(path)
     return r
@@ -75,6 +77,8 @@ def test_leakage_guard_raises(tmp_path):
         {"teacher_old": ok + [trace("c-x-000002")]},                                     # id in an excluded split file
         {"teacher_old": ok + [trace("op-x-000003", template="real.degree_days")]},       # OPSD id prefix
         {"teacher_old": ok + [trace("o-x-000004", template="opsd.capacity_factor")]},     # OPSD template
+        {"teacher_old": ok + [trace("g-x-000005", family="real_grid")]},                 # real_grid family
+        {"teacher_old": ok + [trace("s-x-000006", schema_id="real_opsd")]},              # real_opsd schema
     ]
     for k, srcs in enumerate(cases):
         with pytest.raises(SystemExit, match="LEAKAGE"):
@@ -136,3 +140,39 @@ def test_path_cap_token_filter_replay_and_determinism(tmp_path):
     assert len(sb) == 3 and all(isinstance(r["tools"], str) for r in sb)
     assert len(rp_out) == m["replay"]["rows"] and all(r["tools"] is None or isinstance(r["tools"], str) for r in rp_out)
     assert m2["rows"] == m["rows"]
+
+
+def test_every_output_row_has_row_keys_and_replay_rows_are_normalised(tmp_path):
+    rows = [trace(f"a-x-{i:06d}", path=p, tag=str(p)) for i in range(8) for p in (1, 2)]
+    rp = [{"prompt": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}],
+           "tools": (json.dumps([{"type": "function", "function": {"name": "f"}}]) if i % 2 else None),
+           "id": f"replay-{i}", "category": ["chat", "math", "tools"][i % 3], "source": "s", "license": "x"}
+          for i in range(30)]
+    replay_p = tmp_path / "replay.jsonl"
+    write(replay_p, rp)
+    m = build(tmp_path, {"teacher_old": rows}, replay=replay_p, replay_frac=0.15, val_frac=0.25)
+    for name in ("sft_final_t16.jsonl", "val_final_t16.jsonl"):
+        for r in out_rows(tmp_path, name):
+            assert list(r) == b.ROW_KEYS
+    tr = out_rows(tmp_path)
+    rep = [r for r in tr if r["id"].startswith("replay-")]
+    assert len(rep) == m["replay"]["rows"] > 0
+    assert all(r["template"] is None and r["family"] == "replay" and r["tier"] in {"chat", "math", "tools"}
+               and r["generated_with"] == "s" for r in rep)
+    assert all(r["tools"] is None or isinstance(r["tools"], str) for r in tr)
+    man = json.loads((tmp_path / "out" / "manifest_t16.json").read_text())
+    for key in ("by_category", "by_source", "by_license"):
+        assert sum(man["replay"][key].values()) == len(rep)
+
+
+def test_stale_t12_reminders_replaced_when_built_for_t20(tmp_path):
+    # t12-style stale reminder lines (11 - k) in the source trace; output built for N=20
+    m = build(tmp_path, {"teacher_old": [trace("a-x-000001", n=3, remind=11)]}, max_turns=20)
+    assert m["max_turns"] == 20
+    got = out_rows(tmp_path, "sft_final_t20.jsonl")
+    assert len(got) == 1 and list(got[0]) == b.ROW_KEYS
+    tool_msgs = [x for x in got[0]["prompt"] if x["role"] == "tool"]
+    assert len(tool_msgs) == 3
+    for k, x in enumerate(tool_msgs, start=1):
+        hits = [l for l in x["content"].splitlines() if "[tool calls left:" in l]
+        assert hits == [f"[tool calls left: {20 - k}]"]

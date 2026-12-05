@@ -20,8 +20,10 @@ id collision). Held-out templates and any id in an eval/unseen split are refused
 `final` normalises every non-replay trace to one env setting (stateful sandbox, `efficient_libs` prompt + sci-libs
 tool description by default, reminder lines recomputed for --max-turns), refuses eval/fresh/unseen/eval_real/
 heldout_real ids, held-out question types and OPSD-sourced rows as a HARD ERROR, drops forced-final / duplicate /
-over-long traces, balances the real share to --real-frac, adds --replay-frac of replay, and splits validation by
-item id. Writes sft_final_t{N}.jsonl, val_final_t{N}.jsonl and manifest_t{N}.json under --out.
+over-long traces, balances the real share to --real-frac, adds --replay-frac of replay (replay rows are rewritten
+to ROW_KEYS: family "replay", tier = category, generated_with = source; their license/source counts go in the
+manifest), and splits validation by item id. Writes sft_final_t{N}.jsonl, val_final_t{N}.jsonl and
+manifest_t{N}.json under --out.
 """
 from __future__ import annotations
 
@@ -138,6 +140,13 @@ def pick_replay(replay: list[dict], n_main: int, frac: float, seed: int = 0) -> 
     return pool[:k]
 
 
+def replay_row(r: dict) -> dict:
+    """A replay row in exactly ROW_KEYS order: template None, family "replay", tier = its category, generated_with =
+    its source (license/source stay out of the row and are counted in the manifest instead)."""
+    return {"prompt": r["prompt"], "tools": r.get("tools"), "id": r["id"], "template": None, "family": "replay",
+            "tier": r.get("category"), "generated_with": r.get("source")}
+
+
 def screen(rows: list[dict], banned: set[str], excl: set[str], stats: Counter, src: str) -> list[dict]:
     out = []
     for r in rows:
@@ -228,16 +237,22 @@ DEFAULT_EXCLUDE_ALL = ["data/real/built/eval_real.jsonl", "data/real/built/heldo
 TOKENS_PER_MESSAGE = 4
 
 
-def eval_seed_floor() -> int:
-    """Smallest seed base of any non-train split in the generator registry (eval/fresh/unseen, eval_real/heldout_real)."""
-    bases = []
+def eval_seed_floor() -> tuple[int, list[str]]:
+    """(Smallest seed base of any non-train split in the generator registry (eval/fresh/unseen, eval_real/
+    heldout_real), the registry modules that imported). HARD ERROR when neither module imports: the floor must not
+    be guessed."""
+    bases, used = [], []
     for mod in ("sensorbench.generator.schemas", "sensorbench.generator.real.build"):
         try:
             m = importlib.import_module(mod)
-            bases += [b for s, b in m.SPLIT_SEED_BASE.items() if s not in ("train", "train_real")]
         except Exception:  # generator deps missing
-            pass
-    return min(bases) if bases else 1_000_000
+            continue
+        used.append(mod)
+        bases += [b for s, b in m.SPLIT_SEED_BASE.items() if s not in ("train", "train_real")]
+    if not used:
+        raise SystemExit("neither generator registry module imports (sensorbench.generator.schemas, "
+                         "sensorbench.generator.real.build); refusing to guess the eval seed floor")
+    return (min(bases) if bases else 1_000_000), used
 
 
 def all_ids(paths: list[Path]) -> set[str]:
@@ -269,11 +284,11 @@ def id_seed(item_id: str) -> int | None:
 
 
 def guard_leakage(rows: list[dict], src: str, banned: set[str], excl: set[str], real_ids: set[str] | None = None,
-                  seed_ids: bool = True) -> None:
+                  seed_ids: bool = True, floor: int | None = None) -> None:
     """HARD ERROR on any row whose item id is in an eval/fresh/unseen/eval_real/heldout_real split (non-train split
     seed base, or an excluded id), that belongs to a held-out question type, has OPSD as its real source, or (real
     source with a known train_real item list) is an item outside train_real."""
-    floor = eval_seed_floor()
+    floor = eval_seed_floor()[0] if floor is None else floor
     bad: dict[str, list[str]] = {}
     for r in rows:
         i, t = r.get("id"), str(r.get("template") or "")
@@ -415,6 +430,7 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
     banned = banned_templates()
     excl = eval_ids(exclude_ids or []) | all_ids(exclude_all_ids or [])
     real_ids = all_ids([real_items]) if real_items and Path(real_items).exists() else None
+    floor, floor_mods = eval_seed_floor()
     tok, tok_label = find_tokenizer(tokenizer)
     counts: dict[str, Counter] = {}
     cand: dict[bool, list[dict]] = {False: [], True: []}
@@ -423,7 +439,7 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
         if p is None or not Path(p).exists():
             continue
         raw = read_jsonl(Path(p))
-        guard_leakage(raw, name, banned, excl, real_ids if is_real else None)
+        guard_leakage(raw, name, banned, excl, real_ids if is_real else None, floor=floor)
         c = counts[name] = Counter(raw=len(raw), dropped_forced_final=0, dropped_incomplete=0, dropped_over_max_calls=0,
                                    dropped_over_max_tokens=0, dropped_duplicate_messages=0, dropped_path_cap=0)
         rows = [r for r in raw if not is_forced_final(r)]
@@ -462,13 +478,17 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
     replay_rows, rp = [], {"available": 0, "rows": 0, "dropped_over_max_tokens": 0, "shortfall": 0}
     if replay and replay_frac and Path(replay).exists():
         rr = read_jsonl(Path(replay))
-        guard_leakage(rr, "replay", banned, excl, seed_ids=False)
+        guard_leakage(rr, "replay", banned, excl, seed_ids=False, floor=floor)
         rp["available"] = len(rr)
         rr = [r for r, t in zip(rr, estimate_tokens(rr, tok)) if t <= max_tokens]
         rp["dropped_over_max_tokens"] = rp["available"] - len(rr)
         replay_rows = pick_replay(rr, len(train), replay_frac, seed)
         rp["rows"] = len(replay_rows)
         rp["shortfall"] = max(0, round(len(train) * replay_frac / (1 - replay_frac)) - len(replay_rows))
+        rp["by_category"] = dict(sorted(Counter(r.get("category") for r in replay_rows).items()))
+        rp["by_source"] = dict(sorted(Counter(r.get("source") for r in replay_rows).items()))
+        rp["by_license"] = dict(sorted(Counter(r.get("license") for r in replay_rows).items()))
+        replay_rows = [replay_row(r) for r in replay_rows]
     clean = lambda rs: [{k: r[k] for k in ROW_KEYS} for r in rs]
     train_rows = clean(train) + replay_rows
     random.Random(seed).shuffle(train_rows)
@@ -482,6 +502,7 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
     man = {
         "max_turns": max_turns, "sci_libs": sci_libs, "variant": variant, "seed": seed, "max_tokens": max_tokens,
         "max_paths_per_item": max_paths, "val_frac": val_frac, "token_counter": tok_label,
+        "eval_seed_floor": floor, "eval_seed_floor_modules": floor_mods,
         "per_source": {n: dict(c) for n, c in counts.items()},
         "real_balance": {**bal, "real_before": n_real_pre, "other_before": n_other_pre},
         "real_fraction_nonreplay": round(n_real_main / max(1, len(main_rows)), 4),
