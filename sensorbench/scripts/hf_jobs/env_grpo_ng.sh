@@ -49,7 +49,7 @@ set_vllm "$VLLM_FLAVOR"
 # Launch order: the scarcer/pricier flavor first (the group is pinned to where its first job lands). Default trainer-first when
 # the flavors differ, vllm-first when equal. Override with LAUNCH_ORDER=trainer-first|vllm-first.
 if [ "$TRAINER_FLAVOR" != "$VLLM_FLAVOR" ]; then LAUNCH_ORDER="${LAUNCH_ORDER:-trainer-first}"; else LAUNCH_ORDER="${LAUNCH_ORDER:-vllm-first}"; fi
-VLLM_FALLBACK_FLAVORS="${VLLM_FALLBACK_FLAVORS:-rtx-pro-6000 h200}"
+VLLM_FALLBACK_FLAVORS="${VLLM_FALLBACK_FLAVORS-rtx-pro-6000 h200}"   # set empty to forbid fallbacks (:- would refill it)
 TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVOR" --timeout "${TRAINER_MIN}m"
   --network-group "$GROUP" --network-alias trainer --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
@@ -60,7 +60,12 @@ TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVO
 
 echo "MAX COST: ${TRAINER_MIN}/60 x \$${TRAINER_RATE}/h (trainer ${TRAINER_FLAVOR}) + ${VLLM_MIN}/60 x \$${VLLM_RATE}/h (vLLM ${VLLM_FLAVOR}) = ~\$${MAXCOST} (group ${GROUP}, order ${LAUNCH_ORDER}; trainer image ${TRAINER_IMAGE##*:}, attn ${ATTN_VAL:-yaml/auto}, max_steps ${MAX_STEPS:-yaml}, vllm util ${VLLM_UTIL})"
 GUARD_VLLM_RATE="$VLLM_RATE"; for f in $VLLM_FALLBACK_FLAVORS; do r="${VLLM_RATE_SET:-$(flavor_rate "$f")}"; GUARD_VLLM_RATE=$(python3 -c "print(max($GUARD_VLLM_RATE,$r))"); done
-spend_guard_check "$(python3 -c "print(round($TRAINER_MIN/60*$TRAINER_RATE+$VLLM_MIN/60*$GUARD_VLLM_RATE,2))")"
+GUARD_COST=$(python3 -c "print(round($TRAINER_MIN/60*$TRAINER_RATE+$VLLM_MIN/60*$GUARD_VLLM_RATE,2))")
+# CAP_USD: hard ceiling on the worst case (including every vLLM fallback flavor) before anything launches.
+if [ -n "${CAP_USD:-}" ] && python3 -c "import sys; sys.exit(0 if $GUARD_COST > $CAP_USD else 1)"; then
+  echo "REFUSED: worst-case \$$GUARD_COST (with fallbacks: ${VLLM_FALLBACK_FLAVORS:-none}) is above CAP_USD=$CAP_USD. Nothing launched." >&2; exit 1
+fi
+spend_guard_check "$GUARD_COST"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY RUN, nothing launched. Commands (token passed by name only, never printed):"
   echo "# launch order: ${LAUNCH_ORDER}; vLLM fallbacks if refused (trainer-first only): ${VLLM_FALLBACK_FLAVORS}"
