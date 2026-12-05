@@ -149,3 +149,12 @@ def test_keep_reasoning_carries_turn_reasoning_into_next_request(tmp_path, monke
         assert turn1[0]["reasoning_content"] == "step one: run the code"
     else:
         assert "reasoning_content" not in turn1[0]
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+def test_keep_reasoning_reads_either_vllm_field_name(field):
+    msg = NS(content="visible", tool_calls=None, **{field: "chain of thought"})
+    kept = re_.assistant_to_dict(msg, keep_reasoning=True)
+    assert kept["reasoning_content"] == "chain of thought"
+    assert "reasoning" not in kept
+    assert "reasoning_content" not in re_.assistant_to_dict(msg, keep_reasoning=False)

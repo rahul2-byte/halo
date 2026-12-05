@@ -114,7 +114,8 @@ def assistant_to_dict(msg: Any, keep_reasoning: bool = False) -> dict:
         calls.append({"id": tc.id, "type": "function",
                       "function": {"name": tc.function.name, "arguments": tc.function.arguments}})
     out = {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
-    reasoning = getattr(msg, "reasoning_content", None)
+    # vLLM's field name varies by version (reasoning_content or reasoning); read either
+    reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
     if keep_reasoning and reasoning:
         out["reasoning_content"] = reasoning
     return out
