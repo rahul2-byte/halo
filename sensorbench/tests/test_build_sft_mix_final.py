@@ -1,5 +1,6 @@
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -176,3 +177,83 @@ def test_stale_t12_reminders_replaced_when_built_for_t20(tmp_path):
     for k, x in enumerate(tool_msgs, start=1):
         hits = [l for l in x["content"].splitlines() if "[tool calls left:" in l]
         assert hits == [f"[tool calls left: {20 - k}]"]
+
+
+def replay_pool(n=30):
+    return [{"prompt": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}],
+             "tools": None, "id": f"replay-{i}", "category": "chat", "source": "s", "license": "x"} for i in range(n)]
+
+
+def test_sample_rows_count_real_frac_whole_items_split_after(tmp_path):
+    other = [trace(f"o{i}-x-{i:06d}", template=f"t.{i % 4}", path=p, tag=str(p)) for i in range(60) for p in (1, 2, 3)]
+    real = [trace(f"r{i}-x-{i:06d}", template=f"real.{i % 4}", path=p, tag=str(p)) for i in range(60) for p in (1, 2, 3)]
+    srcs = {"teacher_old": other, "real": real}
+    m = build(tmp_path, srcs, sample_rows=100, val_frac=0.2)
+    s = m["sample_rows"]
+    assert s["requested"] == 100 and s["real_target"] + s["other_target"] == 100
+    nonrep = m["rows"]["train_nonreplay"] + m["rows"]["val_nonreplay"]
+    assert 100 <= nonrep <= 106  # whole items of 3 rows: at most one overshoot per side
+    tr, va = out_rows(tmp_path), out_rows(tmp_path, "val_final_t16.jsonl")
+    assert len(tr) + len(va) == nonrep  # val split ran after sampling, on the sampled rows only
+    real_out = [r for r in tr + va if str(r["template"]).startswith("real.")]
+    assert abs(len(real_out) / nonrep - 0.35) < 0.05  # real fraction survived the sampling
+    per_id = Counter(r["id"] for r in tr + va)
+    assert set(per_id.values()) <= {3}  # whole items only: every kept item keeps all 3 paths
+    assert not {r["id"] for r in tr} & {r["id"] for r in va}
+    assert m["per_source"]["real"]["after_sample"] == len(real_out)
+    ref = build(tmp_path / "ref", srcs, val_frac=0.2)
+    big = build(tmp_path / "big", srcs, sample_rows=100000, val_frac=0.2)  # target above supply: nothing sampled away
+    assert big["rows"]["train_nonreplay"] + big["rows"]["val_nonreplay"] == ref["rows"]["train_nonreplay"] + ref["rows"]["val_nonreplay"]
+
+
+def test_drop_source_skips_source_and_records_it(tmp_path):
+    rows = [trace(f"a-x-{i:06d}") for i in range(6)]
+    sd = [trace(f"s-x-{i:06d}") for i in range(6)]
+    m = build(tmp_path, {"teacher_old": rows, "selfdistill": sd}, drop_sources=["selfdistill"])
+    assert m["dropped_sources"] == ["selfdistill"] and "selfdistill" not in m["per_source"]
+    assert {r["id"] for r in out_rows(tmp_path)} == {f"a-x-{i:06d}" for i in range(6)}
+    with pytest.raises(SystemExit, match="drop-source"):
+        build(tmp_path / "bad", {"teacher_old": rows}, drop_sources=["nope"])
+
+
+def test_no_real_bypasses_balance_and_real_min_check(tmp_path):
+    other = [trace(f"o{i}-x-{i:06d}", template=f"t.{i % 4}") for i in range(50)]
+    real = [trace(f"r{i}-x-{i:06d}", template=f"real.{i % 4}") for i in range(50)]
+    m = build(tmp_path, {"teacher_old": other, "real": real}, no_real=True)
+    assert m["dropped_sources"] == ["real"] and "real" not in m["per_source"]
+    assert m["real_balance"]["action"] == "skipped_dropped_real" and m["real_fraction_nonreplay"] == 0.0
+    assert m["rows"]["train_nonreplay"] == 50 and all(not r["id"].startswith("r-") for r in out_rows(tmp_path))
+    # the real_min > 0 / range check is bypassed with --no-real
+    m2 = build(tmp_path / "b", {"teacher_old": other, "real": real}, no_real=True, real_min=0.0, real_frac=0.0, real_max=0.0)
+    assert m2["real_fraction_nonreplay"] == 0.0
+    with pytest.raises(SystemExit, match="real_min"):
+        build(tmp_path / "c", {"teacher_old": other}, real_min=0.0)
+
+
+def test_replay_frac_zero_adds_no_replay_rows(tmp_path):
+    rows = [trace(f"a-x-{i:06d}") for i in range(10)]
+    replay_p = tmp_path / "replay.jsonl"
+    write(replay_p, replay_pool())
+    m = build(tmp_path, {"teacher_old": rows}, replay=replay_p, replay_frac=0.0)
+    assert m["replay"]["rows"] == 0 and m["replay"]["requested_frac"] == 0.0
+    assert m["rows"]["train"] == 10 and "replay" not in m["by_source_final"]
+    assert all(not r["id"].startswith("replay-") for r in out_rows(tmp_path))
+
+
+def test_max_paths_one_keeps_a_single_path_per_item(tmp_path):
+    rows = [trace(f"a-x-{i:06d}", path=p, tag=str(p)) for i in range(5) for p in (1, 2, 3)]
+    m = build(tmp_path, {"teacher_v3": rows}, max_paths=1)
+    assert m["per_source"]["teacher_v3"]["dropped_path_cap"] == 10
+    got = out_rows(tmp_path)
+    assert len(got) == 5 and len({r["id"] for r in got}) == 5 and m["rows_per_item"] == 1.0
+
+
+def test_tag_suffixes_output_files(tmp_path):
+    rows = [trace(f"a-x-{i:06d}") for i in range(4)]
+    m = build(tmp_path, {"teacher_old": rows}, tag="m1")
+    out = tmp_path / "out"
+    assert m["tag"] == "m1"
+    for fn in ("sft_final_t16_m1.jsonl", "val_final_t16_m1.jsonl", "manifest_t16_m1.json"):
+        assert (out / fn).exists()
+    assert not (out / "manifest_t16.json").exists()
+    assert json.loads((out / "manifest_t16_m1.json").read_text())["tag"] == "m1"

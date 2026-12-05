@@ -23,7 +23,9 @@ heldout_real ids, held-out question types and OPSD-sourced rows as a HARD ERROR,
 over-long traces, balances the real share to --real-frac, adds --replay-frac of replay (replay rows are rewritten
 to ROW_KEYS: family "replay", tier = category, generated_with = source; their license/source counts go in the
 manifest), and splits validation by item id. Writes sft_final_t{N}.jsonl, val_final_t{N}.jsonl and
-manifest_t{N}.json under --out.
+manifest_t{N}.json under --out. Ablation flags: --sample-rows N keeps ~N non-replay rows (whole items, real and
+other sampled separately, val split after sampling), --drop-source NAME / --no-real skip sources, --tag NAME
+suffixes the output files (sft_final_t{N}_{tag}.jsonl etc.).
 """
 from __future__ import annotations
 
@@ -417,14 +419,28 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
           real_frac: float = 0.35, real_min: float = 0.30, real_max: float = 0.40, replay: Path | None = None,
           replay_frac: float = 0.15, max_paths: int = 3, max_tokens: int = 32768, val_frac: float = 0.03, seed: int = 0,
           exclude_ids: list[Path] | None = None, exclude_all_ids: list[Path] | None = None,
-          real_items: Path | None = None, tokenizer: str | None = None) -> dict:
+          real_items: Path | None = None, tokenizer: str | None = None,
+          sample_rows: int | None = None, drop_sources: list[str] | None = None, no_real: bool = False,
+          tag: str | None = None) -> dict:
     """Build the final SFT set: all trace sources normalised to one env setting, real share balanced to
     --real-frac, replay mixed in at --replay-frac, validation split by item id. Writes sft_final_t{N}.jsonl,
-    val_final_t{N}.jsonl and manifest_t{N}.json under ``out``; returns the manifest."""
+    val_final_t{N}.jsonl and manifest_t{N}.json under ``out`` (with ``_{tag}`` before the extension when
+    ``tag`` is given); returns the manifest. ``drop_sources``/``no_real`` skip trace sources entirely
+    (--no-real also bypasses the real-fraction balancing and its range check), ``sample_rows`` keeps ~N
+    non-replay rows (whole items, round-robin across templates, real and other rows sampled separately so
+    the real fraction survives) before the train/val split."""
     variant = variant or ("efficient_libs" if sci_libs else "efficient")
     fmt = dict(max_turns=max_turns, variant=variant, sci_libs=sci_libs)
-    if not 0 < real_min <= real_frac <= real_max < 1:
+    drop = set(drop_sources or [])
+    if no_real:
+        drop.add("real")
+    unknown = sorted(drop - set(FINAL_SOURCES))
+    if unknown:
+        raise SystemExit(f"--drop-source must be one of {sorted(FINAL_SOURCES)}, got {unknown}")
+    if not no_real and not 0 < real_min <= real_frac <= real_max < 1:
         raise SystemExit(f"need 0 < real_min <= real_frac <= real_max < 1, got [{real_min}, {real_frac}, {real_max}]")
+    if sample_rows is not None and sample_rows <= 0:
+        raise SystemExit(f"--sample-rows must be > 0, got {sample_rows}")
     if not 0 <= val_frac < 1:
         raise SystemExit(f"--val-frac must be in [0, 1), got {val_frac}")
     banned = banned_templates()
@@ -435,6 +451,8 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
     counts: dict[str, Counter] = {}
     cand: dict[bool, list[dict]] = {False: [], True: []}
     for name, (_, is_real) in FINAL_SOURCES.items():
+        if name in drop:
+            continue
         p = paths.get(name)
         if p is None or not Path(p).exists():
             continue
@@ -468,10 +486,26 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
     for name, c in counts.items():
         c["after_filters"] = sum(r["_src"] == name for r in pools[False] + pools[True])
     n_real_pre, n_other_pre = len(pools[True]), len(pools[False])
-    real_rows, other_rows, bal = balance_real(pools[True], pools[False], real_frac, real_min, real_max, seed)
+    if no_real or "real" in drop:
+        real_rows, other_rows = [], pools[False]
+        bal = {"action": "skipped_dropped_real", "share_before": 0.0, "target": real_frac, "range": [real_min, real_max],
+               "real_after": 0, "other_after": len(other_rows)}
+    else:
+        real_rows, other_rows, bal = balance_real(pools[True], pools[False], real_frac, real_min, real_max, seed)
+    samp = None
+    if sample_rows is not None:
+        n_bal = len(real_rows) + len(other_rows)
+        share = len(real_rows) / n_bal if n_bal else 0.0
+        t_real = round(sample_rows * share)
+        real_rows = downsample(real_rows, t_real, seed) if t_real else []
+        other_rows = downsample(other_rows, sample_rows - t_real, seed)
+        samp = {"requested": sample_rows, "real_target": t_real, "other_target": sample_rows - t_real,
+                "real_after": len(real_rows), "other_after": len(other_rows)}
     main_rows = sorted(real_rows + other_rows, key=lambda r: (r["id"], order[r["_src"]], r["_path"]))
     for name, c in counts.items():
-        c["after_balance"] = sum(r["_src"] == name for r in main_rows)
+        c["after_balance"] = sum(r["_src"] == name for r in real_rows + other_rows)
+        if samp:
+            c["after_sample"] = sum(r["_src"] == name for r in main_rows)
     train, val = split_val(main_rows, val_frac, seed)
     for name, c in counts.items():
         c["train"], c["val"] = sum(r["_src"] == name for r in train), sum(r["_src"] == name for r in val)
@@ -495,17 +529,19 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
     val_rows = clean(val)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    sfx = f"_{tag}" if tag else ""
     dump = lambda fn, rs: (out / fn).write_text("".join(json.dumps(encode_tools(r)) + "\n" for r in rs))
-    dump(f"sft_final_t{max_turns}.jsonl", train_rows)
-    dump(f"val_final_t{max_turns}.jsonl", val_rows)
+    dump(f"sft_final_t{max_turns}{sfx}.jsonl", train_rows)
+    dump(f"val_final_t{max_turns}{sfx}.jsonl", val_rows)
     n_real_main = sum(r["_src"] == "real" for r in main_rows)
     man = {
         "max_turns": max_turns, "sci_libs": sci_libs, "variant": variant, "seed": seed, "max_tokens": max_tokens,
         "max_paths_per_item": max_paths, "val_frac": val_frac, "token_counter": tok_label,
+        "tag": tag, "dropped_sources": sorted(drop), "sample_rows": samp,
         "eval_seed_floor": floor, "eval_seed_floor_modules": floor_mods,
         "per_source": {n: dict(c) for n, c in counts.items()},
         "real_balance": {**bal, "real_before": n_real_pre, "other_before": n_other_pre},
-        "real_fraction_nonreplay": round(n_real_main / max(1, len(main_rows)), 4),
+        "real_fraction_nonreplay": 0.0 if no_real or "real" in drop else round(n_real_main / max(1, len(main_rows)), 4),
         "replay": {**rp, "requested_frac": replay_frac, "fraction_of_train": round(len(replay_rows) / max(1, len(train_rows)), 4)},
         "rows": {"train": len(train_rows), "val": len(val_rows), "train_nonreplay": len(train), "val_nonreplay": len(val),
                  "total": len(train_rows) + len(val_rows)},
@@ -518,7 +554,7 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
         "by_source_final": dict(Counter(r["_src"] for r in main_rows)) | ({"replay": len(replay_rows)} if replay_rows else {}),
         "by_template": dict(sorted(Counter(r.get("template") or "replay" for r in train_rows).items())),
     }
-    (out / f"manifest_t{max_turns}.json").write_text(json.dumps(man, indent=1))
+    (out / f"manifest_t{max_turns}{sfx}.json").write_text(json.dumps(man, indent=1))
     return man
 
 
@@ -558,6 +594,10 @@ def main(argv=None):
     f.add_argument("--max-tokens", type=int, default=32768)
     f.add_argument("--val-frac", type=float, default=0.03)
     f.add_argument("--seed", type=int, default=0)
+    f.add_argument("--sample-rows", type=int, default=None, help="keep ~N non-replay rows (whole items, round-robin across templates; real and other rows sampled separately) after all filters and the real balance; train/val split after sampling")
+    f.add_argument("--drop-source", action="append", default=[], metavar="NAME", help=f"skip this trace source entirely, one of {sorted(FINAL_SOURCES)} (repeatable)")
+    f.add_argument("--no-real", action="store_true", help="same as --drop-source real; bypasses the real-fraction balancing and the real_min > 0 check")
+    f.add_argument("--tag", default=None, help="output suffix: sft_final_t{N}_{tag}.jsonl, val_final_t{N}_{tag}.jsonl, manifest_t{N}_{tag}.json")
     f.add_argument("--out", required=True)
     f.add_argument("--exclude-ids", nargs="*", default=[], help="jsonl files; rows with split != train (or bare id strings) are refused")
     f.add_argument("--exclude-all-ids", nargs="*", default=DEFAULT_EXCLUDE_ALL, help="jsonl files whose every id is refused (default: eval_real, heldout_real)")
@@ -574,7 +614,8 @@ def main(argv=None):
                     replay=rel(a.replay) if a.replay else None, replay_frac=a.replay_frac, max_paths=a.max_paths_per_item,
                     max_tokens=a.max_tokens, val_frac=a.val_frac, seed=a.seed, exclude_ids=[rel(p) for p in a.exclude_ids],
                     exclude_all_ids=[rel(p) for p in a.exclude_all_ids if rel(p).exists()],
-                    real_items=rel(a.real_items) if a.real_items and rel(a.real_items).exists() else None, tokenizer=a.tokenizer)
+                    real_items=rel(a.real_items) if a.real_items and rel(a.real_items).exists() else None, tokenizer=a.tokenizer,
+                    sample_rows=a.sample_rows, drop_sources=a.drop_source, no_real=a.no_real, tag=a.tag)
         res = {"out": str(rel(a.out)), "max_turns": mt, "sci_libs": sci, "rows": res["rows"], "items": res["items"],
                "real_fraction_nonreplay": res["real_fraction_nonreplay"], "replay": res["replay"], "token_counter": res["token_counter"],
                "tokens_train": res["tokens_train"], "val_item_overlap_with_train": res["val_item_overlap_with_train"]}
