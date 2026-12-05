@@ -4,6 +4,9 @@ Reuses the existing generation code, no reimplementation:
   eval/unseen  -> sensorbench.generator.build.build_split (exactly what eval.sh builds for
                   `--split eval --n 100 --seed 0` / `--split unseen --n 120 --seed 0`)
   eval_real    -> the already-built data/real/built/eval_real.jsonl (+ its files/)
+  eval_real_extra -> items 101-200 of data/items/items_eval_real.tar (the 200-item eval_real tar; the
+                  first 100 rows are the built eval_real.jsonl), tar extracted under <out>/eval_real_tar
+  heldout_real -> the already-built data/real/built/heldout_real.jsonl (data_root data/real/built)
   hard         -> train items no strong model ever solved:
                     - v2 selfdistill items with pass rate 0 (data/sensorbench_v2/selfdistill/pass_rates.jsonl,
                       n_correct == 0), rows from data/sensorbench_v2/train.jsonl
@@ -42,11 +45,13 @@ sys.path.insert(0, str(ROOT))
 
 EVAL_N, UNSEEN_N, EVAL_SEED = 100, 120, 0
 SMOKE_N = 3
+EVAL_REAL_EXTRA_START = 100  # items 101+ of the 200-item eval_real tar (items 1-100 = built eval_real.jsonl)
 
 V2 = ROOT / "data" / "sensorbench_v2"
 V3 = ROOT / "data" / "sensorbench_v3"
 REAL = ROOT / "data" / "real"
 REAL_ITEMS = ROOT / "data" / "real_items"
+EVAL_REAL_TAR = ROOT / "data" / "items" / "items_eval_real.tar"
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -123,10 +128,34 @@ def main(argv=None) -> dict:
     write_jsonl(out / "unseen.jsonl", [audit_row(r) for r in rows])
     sets["unseen"] = {"items": rel(out / "unseen.jsonl"), "data_root": rel(gen), "n": len(rows)}
 
-    # 3. eval_real: every row of the built real eval split
+    # 3. eval_real: every row of the built real eval split (first 100 of the 200-item eval_real tar)
     real_rows = read_jsonl(REAL / "built" / "eval_real.jsonl")
     write_jsonl(out / "eval_real.jsonl", [audit_row(r) for r in real_rows])
     sets["eval_real"] = {"items": rel(out / "eval_real.jsonl"), "data_root": rel(REAL / "built"), "n": len(real_rows)}
+
+    # 3b. eval_real_extra: items 101-200 of the 200-item eval_real tar (data/items/items_eval_real.tar,
+    #     built by `package_items.py --split eval_real --n 200`); tar extracted under <out>/eval_real_tar
+    if not EVAL_REAL_TAR.exists():
+        raise SystemExit(f"missing {EVAL_REAL_TAR}; run `python -m sensorbench.scripts.package_items --split eval_real --n 200 --out data/items/items_eval_real.tar`")
+    import tarfile
+    tar_dir = out / "eval_real_tar"
+    if not (tar_dir / "eval_real.jsonl").exists():
+        tar_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(EVAL_REAL_TAR) as tf:
+            tf.extractall(tar_dir, filter="data")
+    tar_rows = read_jsonl(tar_dir / "eval_real.jsonl")
+    extra = tar_rows[EVAL_REAL_EXTRA_START:]
+    if len(tar_rows) <= EVAL_REAL_EXTRA_START:
+        raise SystemExit(f"{EVAL_REAL_TAR} has only {len(tar_rows)} rows; expected > {EVAL_REAL_EXTRA_START}")
+    if [r["id"] for r in tar_rows[:len(real_rows)]] != [r["id"] for r in real_rows]:
+        raise SystemExit("tar prefix does not match the built eval_real.jsonl")
+    write_jsonl(out / "eval_real_extra.jsonl", [audit_row(r) for r in extra])
+    sets["eval_real_extra"] = {"items": rel(out / "eval_real_extra.jsonl"), "data_root": rel(tar_dir), "n": len(extra)}
+
+    # 3c. heldout_real: every row of the built real heldout split
+    held_rows = read_jsonl(REAL / "built" / "heldout_real.jsonl")
+    write_jsonl(out / "heldout_real.jsonl", [audit_row(r) for r in held_rows])
+    sets["heldout_real"] = {"items": rel(out / "heldout_real.jsonl"), "data_root": rel(REAL / "built"), "n": len(held_rows)}
 
     # 4. hard: train items no strong model ever solved (v2 pass-rate-0 + v3/real no accepted teacher attempt)
     pr = read_jsonl(V2 / "selfdistill" / "pass_rates.jsonl")

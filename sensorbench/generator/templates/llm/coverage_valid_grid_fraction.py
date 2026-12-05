@@ -116,8 +116,9 @@ def build(ctx):
         f"{iso(start)} to {iso(end)} inclusive. Grid slots are start, start+{N_minutes}min, "
         f"start+2*{N_minutes}min, ... up to and including end, all UTC. "
         f"Sentinel values (-999.0, -1.0) are not valid. "
-        f"Duplicate timestamps collapse to one reading keeping the last; a slot is covered iff some valid reading has exactly that grid timestamp. "
-        f"Compute the fraction of grid slots that contain at least one valid reading. "
+        f"Duplicate timestamps collapse to one reading keeping the last. "
+        f"A slot is covered iff the reading kept for its timestamp is valid (not a sentinel) and that timestamp is exactly a grid slot. "
+        f"Compute the fraction of grid slots that are covered. "
         f"Return covered_slots / total_slots rounded to 6 decimal places."
     )
     return ctx.task(ID, prompt, p, ATYPE, None)
