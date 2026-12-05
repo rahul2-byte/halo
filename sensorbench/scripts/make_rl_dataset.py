@@ -19,9 +19,9 @@ POOL_DIR = Path(__file__).resolve().parents[2] / "data" / "frozen_questions" / "
 COLUMNS = ("prompt", "answer", "files", "id", "template", "family", "tier", "pool")
 
 
-def load_rows(pool_jsonl: Path, exclude: set[str], limit: int | None) -> list[dict]:
+def load_rows(pool_jsonl: Path, exclude: set[str], exclude_types: set[str], limit: int | None) -> list[dict]:
     rows = [json.loads(line) for line in pool_jsonl.read_text().splitlines() if line.strip()]
-    rows = [r for r in rows if r["family"] not in exclude]
+    rows = [r for r in rows if r["family"] not in exclude and r["template"] not in exclude_types]
     return rows[:limit] if limit else rows
 
 
@@ -65,17 +65,19 @@ def main() -> None:
     ap.add_argument("--pool", type=Path, default=POOL_DIR / "rl_pool.jsonl")
     ap.add_argument("--files-tar", type=Path, default=POOL_DIR / "files_rl.tar")
     ap.add_argument("--exclude-families", default="", help="comma-separated family names to drop")
+    ap.add_argument("--exclude-types", type=Path, default=None, help="file of template keys (eval types) to drop, one per line")
     ap.add_argument("--limit", type=int, default=None)
     a = ap.parse_args()
     exclude = {x.strip() for x in a.exclude_families.split(",") if x.strip()}
-    rows = load_rows(a.pool, exclude, a.limit)
+    exclude_types = {x.strip() for x in a.exclude_types.read_text().splitlines() if x.strip()} if a.exclude_types else set()
+    rows = load_rows(a.pool, exclude, exclude_types, a.limit)
     if not rows:
         raise SystemExit("no rows left after filtering")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     write_parquet(rows, out / "train.parquet")
     n_files = write_files_tar(a.files_tar, {r["id"] for r in rows}, out / "files.tar")
-    print(f"rows={len(rows)} files={n_files} excluded_families={sorted(exclude)}")
+    print(f"rows={len(rows)} files={n_files} excluded_families={sorted(exclude)} excluded_types={len(exclude_types)}")
     print("pools:", dict(Counter(r["pool"] for r in rows)))
     print("families:", len({r["family"] for r in rows}))
 
