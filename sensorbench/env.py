@@ -406,6 +406,7 @@ if HALO_AVAILABLE:
 
         @contextmanager
         def _episode_binding(self, trajectory):
+            trajectory.info["sb_t0"] = time.time()  # episode wall clock, for the EPISODE_TIMING line
             with super()._episode_binding(trajectory):
                 token = _ACTIVE_SESSION.set(self._session_for(trajectory))
                 try:
@@ -441,6 +442,11 @@ if HALO_AVAILABLE:
 
         # -- grading ----------------------------------------------------------------------------------------
         def _grade_episode(self, trajectory, context=None):
+            # One line per episode: wall seconds (sandbox + engine serving), turns, generated chars. Parsed from the log
+            # for the p50/p90/max rollout tail (runs/q35_grpo_speed2.md); not a metric, so Halo's averages do not hide it.
+            wall = time.time() - trajectory.info.get("sb_t0", time.time())
+            print(f"EPISODE_TIMING wall_s={wall:.1f} turns={trajectory.num_turns} "
+                  f"assistant_chars={self._assistant_chars(trajectory)}", flush=True)
             grade_ = self._apply_tamper(trajectory, self._grade_objective(trajectory, context))
             return self._apply_efficiency(trajectory, grade_)
         def _apply_efficiency(self, trajectory, grade_: EpisodeGrade) -> EpisodeGrade:

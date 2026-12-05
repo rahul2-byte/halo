@@ -23,6 +23,13 @@ model_name_or_path: rahulsingh22/sensorbench-q35-sft-v3-wise075
 # The trainer folds the adapter into the weights on every sync (rollout_adapter_sync: false, weight_push.py merge_lora),
 # so vLLM loads plain merged weights through its normal path.
 use_peft: true
+# Speed settings (runs/q35_grpo_speed2.md): one step of bounded staleness (the next rollouts run while this step trains),
+# a per-episode deadline (engine-serving seconds; a straggler is cancelled, not waited for), and an HTTP timeout long
+# enough for an 8192-token turn (~60 tok/s on a 4B model is ~140 s, past the 120 s default).
+enable_prefetch: true
+prefetch_depth: 1
+episode_timeout: 180
+request_timeout: 300
 lora_r: 64
 lora_alpha: 128
 lora_target_modules:
@@ -42,7 +49,7 @@ lora_target_modules:
 attn_implementation: flash_attention_2 # launcher overrides this per flavor (flavor_attn): auto on h200
 
 environment_type: sensorbench
-max_turns: 16                          # tool-capable replies; the env adds 1 forced final reply (17 total), as the eval
+max_turns: 10                          # tool-capable replies (speed run: the 16-turn tail is cut; baseline uses ~4.5 calls); +1 forced final
 environment_kwargs:
   data_root: /workspace/data/sensorbench
   sandbox_backend: auto
