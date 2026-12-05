@@ -17,7 +17,7 @@
 # Halo can run any of these from the yaml alone; `PYTHONPATH=. torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py <this file>`
 
 model_name_or_path: rahulsingh22/sensorbench-q35-sft-v3-merged
-text_only_model: true                  # Qwen3.5 loads its text tower (same as the SFT run; no vision tower in the RL run)
+# text_only_model is NOT accepted by environmental GRPO (trainer raises on it). Qwen3.5 loads whole (vision tower idle).
 attn_implementation: flash_attention_2 # launcher overrides this per flavor (flavor_attn): auto on h200
 
 environment_type: sensorbench
