@@ -1,0 +1,41 @@
+{
+ "heldout_templates": {
+  "anomaly.episode_count": "prompt = (f\"You are given {ctx.describe(names, 'sensor readings')}. Timestamps are {ctx.ts_desc()}. Rows with \"\n              f\"`{col}` equal to -999 are invalid: drop them before anything else. For asset `{asset}`, sort the \"\n              f\"remaining readings by timestamp. An anomaly episode is a maximal run of consecutive readings (in that \"\n              f\"order) that all have `{col}` strictly greater than {thresh}, where the time between two consecutive \"\n              f\"readings in the run is at most {gap} seconds (a longer time gap, or a reading at or below {thresh}, \"\n              f\"ends the episode). The duration of an episode is last timestamp minus first timestamp. How many \"\n              f\"episodes last at least {min_dur} seconds?\")",
+  "bins.dominant_decile_label": "prompt = (\n        f\"You are given {ctx.describe(names, 'sensor readings')}. Timestamps are {ctx.ts_desc()}. \"\n        f\"Consider only asset `{asset}` and readings with timestamp at or after `{window_start_iso}` and at or before \"\n        f\"`{window_end_iso}` (inclusive). Drop rows where `{col}` is -999.0 or -1.0. Sort the remaining rows by \"\n        f\"timestamp; for rows with identical timestamps, keep the last row in that sorted order (stable sort). \"\n        f\"Let the valid readings be the resulting `{col}` values. If there are fewer than 10 valid readings, answer \"\n        f\"\\\"D5\\\". Otherwise, let min and max be the minimum and maximum of the valid readings. Partition [min, max] \"\n        f\"into 10 equal-width bins: D1 is [min, min+w), D2 is [min+w, min+2w), ..., D9 is [min+8w, min+9w), and D10 \"\n        f\"is [min+9w, max] (includes max), where w = (max - min)/10. Count how many valid readings fall in each bin. \"\n        f\"Return the label D1..D10 with the highest count; if there is a tie, choose the lower-numbered bin.\"\n    )",
+  "joins.region_median": "prompt = head + (f\"Compute the median `{col}` per `{ctx.schema.region_col}` over the joined readings. Which \"\n                     f\"`{ctx.schema.region_col}` has the highest median? Answer with its name as a string.\")\nprompt = head + f\"What is the median `{col}` over all joined readings of assets in region `{region}`?\" + unit_clause(unit)",
+  "missing.interpolation_completeness_gain_asset": "prompt = (\n        f\"You are given {ctx.describe(names, 'sensor readings')}. Timestamps are {ctx.ts_desc()}. \"\n        f\"The analysis window is [{iso(start)}, {iso(end)}) with start inclusive and end exclusive. \"\n        f\"The 1-minute grid is start + k minutes for k = 0, 1, ..., N-1, where N = (end - start) in whole minutes = {N}. \"\n        f\"An absent row and an explicit NaN value in `{col}` are both treated as missing. \"\n        f\"If duplicate (asset id, timestamp) rows exist, keep the last row in file order for that asset/timestamp before reindexing; if its `{col}` value is NaN, that grid point remains missing. \"\n        f\"Forward-fill and backward-fill are not allowed; only interior linear interpolation in time is allowed. \"\n        f\"A missing grid point t is filled only if there is a nearest original non-NaN observation before t and a nearest original non-NaN observation after t, and t_after - t_before <= {G} minutes; interpolated values are not used as bracketing points for other gaps. \"\n        f\"The interpolated value at t is v_before + (v_after - v_before) * (t - t_before) / (t_after - t_before). \"\n        f\"Leading and trailing missing points, and gaps longer than {G} minutes, remain missing. \"\n        f\"Completeness before/after interpolation is 100 * (# non-missing grid points) / {N}; gain is after_completeness - before_completeness in percentage points; do not round intermediate values. \"\n        f\"Return the asset id with the largest gain; ties are broken by the lexicographically smallest asset id. If all assets have the same gain, return the lexicographically smallest asset id.\"\n    )",
+  "quality.longest_sentinel_aware_gap": "prompt = (\n        f\"You are given {ctx.describe(names, 'sensor readings')}. All timestamps are UTC with second resolution \"\n        f\"({ctx.ts_desc()}). The asset id column is `{ctx.asset_col()}`, the timestamp column is `{ctx.ts_col()}`, \"\n        f\"the value column is `{col}`, and there is a `row_id` column. First, for any duplicate (asset id, timestamp) \"\n        \"pairs keep only the row with the largest `row_id`; discard all other duplicate rows. Then discard rows whose \"\n        f\"value is NaN or exactly -999.0. For each asset, sort its remaining rows ascending by timestamp and compute \"\n        \"differences in seconds between consecutive timestamps of that same asset. Ignore differences of 0 seconds. \"\n        \"What is the maximum positive difference across all assets, as a whole number of seconds (answer 0 if no \"\n        \"positive difference exists)?\" + unit_clause(\"seconds\")\n    )",
+  "ratio.time_weighted_mean_ratio": "prompt = (\n        f\"You are given {ctx.describe(names, 'sensor readings for two sensors on the same asset')}. \"\n        f\"Timestamps are {ctx.ts_desc()}. Rows may be in any order. \"\n        f\"The file contains columns `{col_a}` and `{col_b}` for sensors A and B respectively, \"\n        f\"along with `{ctx.ts_col()}` and `{ctx.asset_col()}`. \"\n        f\"For asset `{asset}`, perform the following steps:\\n\"\n        f\"1. Treat any value equal to -999.0 or -1.0 in `{col_a}` or `{col_b}` as missing for that sensor \"\n        f\"(drop the sentinel value, not the entire row).\\n\"\n        f\"2. Collapse duplicate timestamps for each sensor independently: for each timestamp and each sensor, \"\n        f\"keep the last non-missing value in file order; if a timestamp has only one sensor's value, \"\n        f\"the other sensor is missing at that timestamp.\\n\"\n        f\"3. Create a regular grid of UTC timestamps from {iso(window_start)} to {iso(window_end)} inclusive \"\n        f\"with step {grid_step} seconds.\\n\"\n        f\"4. For each sensor, forward-fill its values onto the grid: at each grid point, use the most recent \"\n        f\"non-missing value of that sensor at or before the grid point, but only if the time difference is at most \"\n        f\"{max_gap} seconds; otherwise leave it missing.\\n\"\n        f\"5. At each grid point where both sensors have a value and `{col_b}` is not 0, compute \"\n        f\"ratio = `{col_a}` / `{col_b}`.\\n\"\n        f\"6. Compute the time-weighted mean of these ratios as sum(ratio * dt) / sum(dt), where \"\n        f\"dt = {grid_step} seconds for every grid point (so it is the arithmetic mean of the ratios).\"\n    )",
+  "timezones.mixed_offset_nearest_join": "prompt = (f\"You are given {ctx.describe(names, 'sensor readings')} and {ctx.describe(enames, 'events')}. Reading \"\n              f\"timestamps are {ctx.ts_desc()}. The `event_ts` values are ISO-8601 strings with differing UTC offsets \"\n              f\"(Z, +05:30, -04:00, ...); convert them to UTC. Match each event to the nearest reading in time of the \"\n              f\"same `{ctx.asset_col()}`, keeping the match only if it is at most {tol} seconds away (inclusive); \"\n              f\"events with no such reading are dropped. What is the mean `{col}` of the matched readings, one per \"\n              f\"matched event?\" + unit_clause(unit))"
+ },
+ "keywords": [
+  "decile",
+  "dominant bin",
+  "quantile bin",
+  "quantile label",
+  "time-weighted",
+  "time weighted",
+  "duration-weighted",
+  "weighted mean ratio",
+  "weighted average ratio",
+  "interpolation completeness",
+  "completeness gain",
+  "gain in completeness",
+  "filled fraction gain",
+  "sentinel-aware gap",
+  "sentinel aware",
+  "gap ignoring sentinel",
+  "episode count",
+  "count episodes",
+  "number of episodes",
+  "anomaly episode",
+  "region median",
+  "median by region",
+  "per-region median",
+  "nearest join",
+  "asof join on time",
+  "mixed offset",
+  "mixed utc offset",
+  "offset-aware nearest"
+ ]
+}
