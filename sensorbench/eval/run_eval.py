@@ -20,8 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from sensorbench import prompts
-from sensorbench.env import grade_final, run_episode
-from sensorbench.grader import episode_stats, format_ok
+from sensorbench.env import run_episode, turn_list
 from sensorbench.sandbox import SandboxInfraError, harden_paths, make_sandbox
 
 DEFAULT_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}
@@ -81,7 +80,8 @@ def forbidden_train_templates() -> set[str]:
 def tool_calls_left(messages: list[dict], max_turns: int, forced_final: bool, upto: int) -> int:
     """Tool calls the model may still make after the tool turn that ends at ``messages[upto]``.
     run_episode gives max_turns replies; the last must be the answer unless a forced final reply follows."""
-    k = sum(1 for m in messages[:upto + 1] if m.get("role") == "assistant")
+    start = max((i for i in range(upto + 1) if messages[i].get("role") == "user"), default=0)  # this turn's question
+    k = sum(1 for m in messages[start:upto + 1] if m.get("role") == "assistant")
     return max(0, max_turns - k - (0 if forced_final else 1))
 
 
@@ -153,6 +153,7 @@ def aggregate(records: list[dict], heldout: set[str] | None = None) -> dict:
     for r in records:
         if r["failure"]:
             fails[r["failure"]] += 1
+    sessions = [r for r in records if len(r.get("turn_scores") or []) > 1]
     return {
         "n_items": len({r["id"] for r in records}),
         "n_episodes": len(records),
@@ -171,6 +172,9 @@ def aggregate(records: list[dict], heldout: set[str] | None = None) -> dict:
         "avg_completion_tokens": _mean(r["completion_tokens"] for r in records),
         "avg_reasoning_tokens": _mean(float(r.get("reasoning_tokens") or 0) for r in records),
         "failures": {"total": sum(fails.values()), **fails},
+        **({"session_accuracy": _mean(float(r["session_correct"]) for r in sessions),
+            "turn_accuracy": _mean(s for r in sessions for s in r["turn_scores"]), "n_sessions": len(sessions)}
+           if sessions else {}),
     }
 
 
@@ -214,12 +218,15 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
                 resp = await client.chat.completions.create(
                     model=args.model, messages=messages, seed=seed * 100_003 + idx,
                     timeout=args.request_timeout, **kw, **sampling)
-                state["tokens"] += getattr(resp.usage, "completion_tokens", 0) or 0
+                ctok = getattr(resp.usage, "completion_tokens", 0) or 0
+                state["tokens"] += ctok
                 rtok = reasoning_tokens_of(resp)
                 state["reasoning_tokens"] += rtok
                 state["reasoning"].append(rtok)
                 state["finish"].append(getattr(resp.choices[0], "finish_reason", None))
-                return assistant_to_dict(resp.choices[0].message, keep_reasoning=getattr(args, "keep_reasoning", False))
+                out = assistant_to_dict(resp.choices[0].message, keep_reasoning=getattr(args, "keep_reasoning", False))
+                # per-reply counts for the per-turn records (run_episode reads them; they never enter the transcript)
+                return {**out, "completion_tokens": ctok, "reasoning_tokens": rtok}
             except Exception as exc:  # noqa: BLE001
                 text = str(exc).lower()
                 if getattr(exc, "status_code", None) == 400 and (
@@ -237,22 +244,14 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         return asyncio.run_coroutine_threadsafe(call_model(messages, tools), loop).result()
 
     failure, err, forced = None, None, False
+    turns: list[dict] = []
     try:
         res = await loop.run_in_executor(pool, lambda: run_episode(
             policy, item, sandbox, args.data_root, system_prompt=system_prompt, max_turns=args.max_turns,
             stateful=getattr(args, "stateful_sandbox", False), sci_libs=getattr(args, "sci_libs", False),
-            keep_reasoning=getattr(args, "keep_reasoning", False)))
-        messages, objective, completed, stats = res.messages, res.objective, res.completed, res.stats
-        if force_final and not completed:
-            messages = list(messages) + [{"role": "user", "content": prompts.FORCE_FINAL_MESSAGE}]
-            sent = add_turn_reminders(messages, args.max_turns, True) if reminder else messages
-            reply = await call_model(sent, None)
-            messages.append({"role": "assistant", "content": reply.get("content") or ""})
-            forced = True
-            completed = True
-            final = messages[-1]["content"]
-            objective = grade_final(final, item.get("answer"))
-            stats = {**episode_stats(messages), "format_ok": bool(format_ok(final))}
+            keep_reasoning=getattr(args, "keep_reasoning", False), final_answer_on_limit=force_final))
+        messages, objective, completed, stats, turns = res.messages, res.objective, res.completed, res.stats, res.turns
+        forced = any(t["forced_final"] for t in turns)
     except ContextOverflow as exc:
         messages, objective, completed, err = state["last"], 0.0, False, f"context_overflow: {exc}"[:300]
         stats = {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
@@ -262,13 +261,15 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
     except Exception as exc:  # noqa: BLE001  API/other failure after retries
         failure, err = "api", f"{type(exc).__name__}: {exc}"[:300]
         messages, objective, completed, stats = state["last"], 0.0, False, {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
+    turn_scores = [float(t["objective"]) for t in turns] or [0.0] * len(turn_list(item))
     rec = {
         "id": item["id"], "seed": seed, "template": item.get("template"), "family": item.get("family"),
         "tier": item.get("tier"), "schema_id": item.get("schema_id"), "objective": float(objective),
         "completed": bool(completed), "format_ok": bool(stats.get("format_ok")),
         "n_tool_calls": stats.get("n_tool_calls", 0), "n_errors": stats.get("n_errors", 0),
         "completion_tokens": state["tokens"], "reasoning_tokens": state["reasoning_tokens"], "failure": failure, "error": err,
-        "forced_final": forced,
+        "forced_final": forced, "turn_scores": turn_scores, "session_correct": all(s >= 1.0 for s in turn_scores),
+        "turns": turns,
     }
     if reminder:
         messages = add_turn_reminders(messages, args.max_turns, force_final)

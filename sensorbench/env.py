@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -147,10 +148,31 @@ class EpisodeResult:
     objective: float
     completed: bool
     stats: dict[str, Any] = field(default_factory=dict)
+    turns: list[dict] = field(default_factory=list)  # one record per user turn: objective, counts, tokens, wall_s
 
 
 # policy(messages, tools) -> assistant message dict {"content": str, "tool_calls": [...]|None}
 Policy = Callable[[list[dict], list[dict]], Mapping[str, Any]]
+
+
+def turn_list(item: Mapping[str, Any]) -> list[dict]:
+    """The user turns of an item: its ``turns`` (a multi-turn session) or the single ``prompt`` with its ``answer``."""
+    turns = decode_field(item.get("turns"))
+    if not turns:
+        return [{"question": item["prompt"], "gold": item.get("answer")}]
+    return [{"question": t["question"], "gold": t["gold"]} for t in turns]
+
+
+def _turn_record(turn_messages: list[dict], gold: Any, completed: bool, forced: bool, wall_s: float,
+                 completion_tokens: int, reasoning_tokens: int) -> dict:
+    final = turn_messages[-1]["content"] if completed else None
+    stats = episode_stats(turn_messages)
+    return {
+        "objective": grade_final(final, gold) if completed else 0.0,
+        "completed": completed, "forced_final": forced, "format_ok": bool(completed and format_ok(final)),
+        "n_tool_calls": stats["n_tool_calls"], "n_errors": stats["n_errors"],
+        "completion_tokens": completion_tokens, "reasoning_tokens": reasoning_tokens, "wall_s": round(wall_s, 3),
+    }
 
 
 def run_episode(
@@ -168,52 +190,67 @@ def run_episode(
     sci_libs: bool = False,
     keep_reasoning: bool = False,
 ) -> EpisodeResult:
-    messages: list[dict] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": item["prompt"]}]
+    """One episode. A multi-turn item (``turns``) is one conversation: each user turn gets its own budget of
+    ``max_turns`` tool-capable replies, the same sandbox session and the full history, and is graded on its own gold."""
+    turns = turn_list(item)
+    messages: list[dict] = [{"role": "system", "content": system_prompt}]
     tools = tool_schema(stateful, sci_libs)
-    completed = False
+    records: list[dict] = []
     session = None
     try:
-        for _ in range(max_turns):
-            reply = dict(policy([dict(m) for m in messages], tools))
-            content = reply.get("content") or ""
-            calls = reply.get("tool_calls") or None
-            if calls:
-                calls = calls[:MAX_TOOL_CALLS_PER_TURN]
-            amsg = {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
-            if reply.get("reasoning"):  # thinking teachers: chain of thought kept apart from the visible content
-                amsg["reasoning"] = reply["reasoning"]
-            if keep_reasoning and reply.get("reasoning_content"):  # interleaved thinking: sent back in later turns
-                amsg["reasoning_content"] = reply["reasoning_content"]
-            messages.append(amsg)
-            if not calls:
-                completed = True
-                break
-            if session is None:
-                files = load_task_files(item.get("files"), data_root)
-                session = sandbox.open_session(files, stateful=True) if stateful else sandbox.open_session(files)
-            results = execute_tool_calls(calls, session, timeout)
-            if turn_reminder:  # same line the Halo env appends; stored inline in the transcript
-                left = calls_left(sum(m["role"] == "assistant" for m in messages), max_turns, final_answer_on_limit)
-                for r in results:
-                    r["content"] = with_reminder(r["content"], left)
-            messages.extend(results)
-        if not completed and final_answer_on_limit:
-            # forced final: one extra user message, tools disabled, graded like any final reply
-            messages.append({"role": "user", "content": prompts.FORCE_FINAL_MESSAGE})
-            reply = dict(policy([dict(m) for m in messages], None))
-            amsg = {"role": "assistant", "content": reply.get("content") or ""}
-            if reply.get("reasoning"):
-                amsg["reasoning"] = reply["reasoning"]
-            messages.append(amsg)
-            completed = True
+        for turn in turns:
+            messages.append({"role": "user", "content": turn["question"]})
+            start = len(messages)  # first message of this turn's reply chain
+            t0 = time.time()
+            completed, forced = False, False
+            ctok = rtok = 0
+            for _ in range(max_turns):
+                reply = dict(policy([dict(m) for m in messages], tools))
+                ctok += int(reply.get("completion_tokens") or 0)
+                rtok += int(reply.get("reasoning_tokens") or 0)
+                content = reply.get("content") or ""
+                calls = reply.get("tool_calls") or None
+                if calls:
+                    calls = calls[:MAX_TOOL_CALLS_PER_TURN]
+                amsg = {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
+                if reply.get("reasoning"):  # thinking teachers: chain of thought kept apart from the visible content
+                    amsg["reasoning"] = reply["reasoning"]
+                if keep_reasoning and reply.get("reasoning_content"):  # interleaved thinking: sent back in later turns
+                    amsg["reasoning_content"] = reply["reasoning_content"]
+                messages.append(amsg)
+                if not calls:
+                    completed = True
+                    break
+                if session is None:
+                    files = load_task_files(item.get("files"), data_root)
+                    session = sandbox.open_session(files, stateful=True) if stateful else sandbox.open_session(files)
+                results = execute_tool_calls(calls, session, timeout)
+                if turn_reminder:  # same line the Halo env appends; stored inline in the transcript
+                    left = calls_left(sum(m["role"] == "assistant" for m in messages[start:]), max_turns,
+                                      final_answer_on_limit)
+                    for r in results:
+                        r["content"] = with_reminder(r["content"], left)
+                messages.extend(results)
+            if not completed and final_answer_on_limit:
+                # forced final: one extra user message, tools disabled, graded like any final reply
+                messages.append({"role": "user", "content": prompts.FORCE_FINAL_MESSAGE})
+                reply = dict(policy([dict(m) for m in messages], None))
+                ctok += int(reply.get("completion_tokens") or 0)
+                rtok += int(reply.get("reasoning_tokens") or 0)
+                amsg = {"role": "assistant", "content": reply.get("content") or ""}
+                if reply.get("reasoning"):
+                    amsg["reasoning"] = reply["reasoning"]
+                messages.append(amsg)
+                completed, forced = True, True
+            records.append(_turn_record(messages[start:], turn["gold"], completed, forced, time.time() - t0, ctok, rtok))
     finally:
         if session is not None:
             session.close()
-    final = messages[-1]["content"] if completed else None
-    objective = grade_final(final, item.get("answer")) if completed else 0.0
+    completed = all(r["completed"] for r in records)
+    objective = sum(r["objective"] for r in records) / len(records)
     stats = episode_stats(messages)
-    stats["format_ok"] = bool(completed and format_ok(final))
-    return EpisodeResult(messages, objective, completed, stats)
+    stats["format_ok"] = all(r["format_ok"] for r in records)
+    return EpisodeResult(messages, objective, completed, stats, records)
 
 
 # --------------------------------------------------------------------------------------------------------------
