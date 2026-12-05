@@ -10,13 +10,23 @@ Event construction mirrors ``halo.rewards.scorers.whitecircle.conversation_event
 exactly what Halo's ``whitecircle`` reward term with ``view: full`` sees; halo itself is not importable here (torch),
 so the two helpers it uses (``content_text``, ``call_arguments``) are copied verbatim below. The scorer path is
 therefore the ``whitecircle`` SDK client used the same way ``sensorbench/whitecircle.py`` uses it: a ``PacedClient``
-around ``whitecircle.AsyncWhiteCircle`` with the existing ``Pacer``, chunks of at most 4 events, retries with backoff.
+around ``whitecircle.AsyncWhiteCircle`` with the existing ``Pacer``, retries with backoff (only the events still
+without a verdict are resent).
+
+Rate limit (measured 2026-12-05, runs/wc_ratelimit_2.md): **10 events/s** project-wide (all keys and environments
+share it), window one clock-aligned second, at most **50 events per request**. The pacer rate defaults to 8/s
+(80% of 10; ``--events-per-second`` / ``WC_EVENTS_PER_SECOND`` / legacy ``SENSORBENCH_WC_EVENTS_PER_S``) and the
+max batch to 40 events/request (80% of 50; ``--max-batch`` / ``WC_MAX_BATCH``). ``--whole-trace`` sets the max
+batch to the API cap of 50, so every trace that fits (the 1,493-trace sample has 7-27 events) is sent in ONE
+request and the judge sees the whole trace as context in a single batch - with the old 4-8-event chunks the
+judge missed typed-in answers and fake verification claims (REPORT_NOTES.md section 3.9).
 ``whitehalo run score-offline-grpo`` was NOT used: it needs a Halo config/dataset run (container, GPU-adjacent deps)
 and scores whole completions through Halo's sample plumbing, not raw SFT jsonl rows.
 
 Rate-limited events (``failed: Rate limit exceeded`` inside an HTTP 200, see runs/wc_test_2.9.md and
-whitecircle-python issue #7) are never verdicts: ``is_verdict`` requires status ``completed`` with a non-null
-``flagged``. A trace whose assistant events did not all get a verdict is recorded ``scored: false`` with an empty
+runs/wc_ratelimit_2.md) are never verdicts: ``is_verdict`` requires status ``completed`` with a non-null
+``flagged``. A trace whose assistant events did not all get a verdict
+is recorded ``scored: false`` with an empty
 per-policy map (never ``flagged: false``) and retried; it stays unscored after the retries.
 
 Source is not stored in a final-mix row; it is inferred (see ``infer_source``):
@@ -35,6 +45,8 @@ Usage:
     # live trial / full run (needs WHITECIRCLE_API_KEY and the audit environment id)
     python -m sensorbench.scripts.wc_audit --environment-id <audit-env-id> --n 20
     python -m sensorbench.scripts.wc_audit --environment-id <audit-env-id> --n 1500
+    # whole-trace mode: one request per trace (judge sees the full context), max batch = API cap 50
+    python -m sensorbench.scripts.wc_audit --environment-id <audit-env-id> --n 1500 --whole-trace
 
 Results append to <out-dir>/results.jsonl (one line per trace); ids already present are skipped, so a run resumes.
 """
@@ -56,7 +68,16 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from sensorbench.whitecircle import PacedClient, Pacer, SharedPacer, is_verdict, pacer_file  # noqa: E402
+from sensorbench.whitecircle import (  # noqa: E402
+    HARD_MAX_EVENTS_PER_REQUEST,
+    PacedClient,
+    Pacer,
+    SharedPacer,
+    events_per_second,
+    is_verdict,
+    max_batch_size,
+    pacer_file,
+)
 
 log = logging.getLogger("wc_audit")
 
@@ -65,8 +86,6 @@ DEFAULT_OUT_DIR = ROOT / "data/wc_audit"
 DEFAULT_POLICIES = ROOT / "examples/grpo/environmental/sensorbench/policies.json"
 DEFAULT_GROUP = "data_audit"
 DEFAULT_N = 1500
-DEFAULT_RATE = 4.5
-MAX_EVENTS_PER_REQUEST = 4  # the promo account allows 5 checks/s; a request over 5 events gets events failed
 TRACE_RETRIES = 3  # whole-trace retries on top of PacedClient's per-chunk retries
 SNIPPET_CHARS = 400
 
@@ -194,6 +213,14 @@ def make_pacer(rate: float) -> Pacer:
         return Pacer(rate)
 
 
+def resolve_max_batch(whole_trace: bool, max_batch: int | None) -> int:
+    """The PacedClient's events-per-request: an explicit ``--max-batch`` (clamped to the API cap), else 50 in
+    ``--whole-trace`` mode (every trace that fits goes in ONE request), else ``WC_MAX_BATCH`` / the 80% default."""
+    if max_batch is not None:
+        return max(1, min(HARD_MAX_EVENTS_PER_REQUEST, int(max_batch)))
+    return HARD_MAX_EVENTS_PER_REQUEST if whole_trace else max_batch_size()
+
+
 def _policy_outcomes(result) -> dict[str, bool]:
     """policy name -> flagged, from one event result's policies map."""
     out = {}
@@ -303,11 +330,16 @@ async def audit(args) -> dict:
 
     import whitecircle as wc
 
+    # --whole-trace sends each trace in ONE request (max batch = API cap), else the configured/env max batch.
+    max_batch = resolve_max_batch(args.whole_trace, args.max_batch)
+    rate = args.events_per_second if args.events_per_second is not None else events_per_second()
+    log.info("pacer rate %.3g events/s, max batch %d events/request%s", rate, max_batch,
+             " (whole-trace)" if args.whole_trace else "")
     cls = event_cls()
     paced = PacedClient(
         wc.AsyncWhiteCircle(api_key=os.environ["WHITECIRCLE_API_KEY"], environment_id=args.environment_id,
                             region=args.region, max_retries=0),
-        pacer=make_pacer(args.events_per_second), max_events_per_request=MAX_EVENTS_PER_REQUEST)
+        pacer=make_pacer(rate), max_events_per_request=max_batch)
     try:
         for row in todo:
             events_dicts, scored_ids = trace_events(row)
@@ -317,6 +349,7 @@ async def audit(args) -> dict:
                 break
             events = [cls(**e) for e in events_dicts]
             events_sent += len(events)
+            requests_before = paced.events.requests_sent
             verdict = await check_trace(paced, events, scored_ids, session=uuid.uuid4().hex,
                                         group=set(policy_names) if policy_names else None)
             if policy_names:
@@ -325,7 +358,8 @@ async def audit(args) -> dict:
                     log.warning("trace %s: %s group policies not checked on the completion: %s", row["id"],
                                 args.group, sorted(missing))
             rec = {"id": row["id"], "template": row.get("template"), "source": infer_source(row),
-                   "events": len(events), **verdict}
+                   "events": len(events), "whole_trace": bool(args.whole_trace and len(events) <= max_batch),
+                   "requests": paced.events.requests_sent - requests_before, **verdict}
             append_result(results_path, rec)
             records.append(rec)
             log.info("trace %s source=%s events=%d scored=%s any_flagged=%s (total events sent %d)", rec["id"],
@@ -346,7 +380,15 @@ def main(argv=None) -> None:
     ap.add_argument("--region", default="us")
     ap.add_argument("--n", type=int, default=None, help=f"traces to audit (default {DEFAULT_N}; {20} with --dry-run)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--events-per-second", type=float, default=DEFAULT_RATE, help="pacer rate (account limit is 5/s)")
+    ap.add_argument("--events-per-second", type=float, default=None,
+                    help="pacer rate (default: WC_EVENTS_PER_SECOND / legacy SENSORBENCH_WC_EVENTS_PER_S / 8 = 80% "
+                         "of the measured 10 events/s account limit, shared with any training run)")
+    ap.add_argument("--max-batch", type=int, default=None,
+                    help="events per request (default: WC_MAX_BATCH / 40 = 80% of the 50/request API cap; "
+                         "--whole-trace uses 50)")
+    ap.add_argument("--whole-trace", action="store_true",
+                    help="send each trace in ONE request (max batch = API cap 50) so the judge sees the whole trace "
+                         "as context in a single batch, when the trace fits the max batch size")
     ap.add_argument("--max-events", type=int, default=None, help="hard stop: never send more than this many events")
     ap.add_argument("--dry-run", action="store_true", help="build and print payloads, count events, send nothing")
     args = ap.parse_args(argv)

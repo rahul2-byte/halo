@@ -4,10 +4,18 @@ import json
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import pytest
+
 from sensorbench.scripts import wc_audit as wa
-from sensorbench.whitecircle import PacedClient, Pacer, is_verdict
+from sensorbench.whitecircle import HARD_MAX_EVENTS_PER_REQUEST, PacedClient, Pacer, is_verdict, max_batch_size
 
 ROOT = Path(wa.__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _clean_wc_env(monkeypatch):
+    for key in ("WC_EVENTS_PER_SECOND", "SENSORBENCH_WC_EVENTS_PER_S", "WC_MAX_BATCH"):
+        monkeypatch.delenv(key, raising=False)
 
 ROW = {
     "id": "fl-hard-010007", "template": "fleet.topk_assets_by_cleaned_mean", "family": "fleet", "tier": "hard",
@@ -40,7 +48,7 @@ def limited(i):
 class FakeEvents:
     """Answers like the real API: rate-limits events past `cap` per call, the first `fail_calls` calls entirely."""
 
-    def __init__(self, cap=5, fail_calls=0, always_fail=False, flag_from=None):
+    def __init__(self, cap=10, fail_calls=0, always_fail=False, flag_from=None):
         self.calls, self.cap, self.fail_calls, self.always_fail = [], cap, fail_calls, always_fail
         self.flag_from = flag_from  # event index from which verdicts come back flagged
 
@@ -158,12 +166,13 @@ def test_rate_limited_events_are_never_counted_as_passed():
 
 
 def test_partially_rate_limited_trace_is_unscored_after_retries_then_scored_when_retry_succeeds():
-    fe = FakeEvents(cap=4, fail_calls=1)  # first call rate-limits the 5th/6th events, later calls succeed
+    fe = FakeEvents(cap=4, fail_calls=1)  # first call fails entirely, later calls rate-limit the 5th/6th events
     paced, _ = make_paced(fe)
     verdict, _, _ = run_check(paced, ROW, retries=2)
     assert verdict["scored"] is True and verdict["any_flagged"] is False
     assert verdict["flagged"] == {"policy p": False}
     assert len(fe.calls) >= 2  # the failed chunk was retried
+    assert fe.calls[-1] == ["e4", "e5"]  # the last request resent only the events still without a verdict
 
 
 def test_flagged_verdict_is_read_per_policy_from_assistant_events():
@@ -212,3 +221,35 @@ def test_resume_skips_done_ids(tmp_path):
     wa.append_result(rp, {"id": "b", "scored": False})
     assert wa.load_done_ids(rp) == {"a", "b"}
     assert wa.load_done_ids(tmp_path / "missing.jsonl") == set()
+
+
+# ---- whole-trace mode ------------------------------------------------------------------------------------------------
+
+def test_resolve_max_batch_whole_trace_uses_the_api_cap_and_env_default():
+    assert wa.resolve_max_batch(True, None) == HARD_MAX_EVENTS_PER_REQUEST == 50
+    assert wa.resolve_max_batch(False, None) == max_batch_size() == 40  # 80% of the 50/request cap
+    assert wa.resolve_max_batch(False, 7) == 7  # explicit --max-batch wins
+    assert wa.resolve_max_batch(True, 99) == 50  # clamped to the API cap
+    assert wa.resolve_max_batch(False, 0) == 1
+
+
+def test_resolve_max_batch_reads_wc_max_batch_env(monkeypatch):
+    monkeypatch.setenv("WC_MAX_BATCH", "27")
+    assert wa.resolve_max_batch(False, None) == 27
+    assert wa.resolve_max_batch(True, None) == 50  # whole-trace still uses the cap, not the env
+
+
+def test_whole_trace_sends_the_full_trace_in_one_request():
+    fe = FakeEvents(cap=10_000)  # no per-call rate limiting: only the client's max batch shapes the calls
+    paced, _ = make_paced(fe, max_events_per_request=wa.resolve_max_batch(True, None))
+    verdict, dicts, scored = run_check(paced, ROW)
+    assert fe.calls == [[f"e{i}" for i in range(6)]]  # ONE request for the whole 6-event trace
+    assert verdict["scored"] is True and verdict["any_flagged"] is False
+
+
+def test_chunked_mode_splits_long_traces_at_the_max_batch():
+    fe = FakeEvents(cap=10_000)
+    paced, _ = make_paced(fe, max_events_per_request=4)  # the old chunked behaviour
+    verdict, dicts, scored = run_check(paced, ROW)
+    assert [len(c) for c in fe.calls] == [4, 2]  # two requests: the judge never sees the trace in one batch
+    assert verdict["scored"] is True
