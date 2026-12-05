@@ -10,6 +10,8 @@ cp -r /workspace/sb/sensorbench /workspace/
 [ -d /workspace/sb/examples ] && cp -r /workspace/sb/examples/. /workspace/examples/
 # HALO_OVERLAY=1: copy Halo's package from the code repo over the image's (the fla #640 torch backward lives there)
 [ "${HALO_OVERLAY:-0}" = 1 ] && cp -r /workspace/sb/halo/. /workspace/halo/
+# HALO_TORCH_GATED_BACKWARD=1: apply only Halo's torch gated chunk backward (commits b88c7fa6, 67a433bb) to the image's halo
+[ "${HALO_TORCH_GATED_BACKWARD:-0}" = 1 ] && python /workspace/sb/sensorbench/scripts/hf_jobs/patch_torch_gated_backward.py /workspace/sb/halo /workspace/halo
 # EXTRA_PIP: optional pinned leaf packages installed without deps (set by sft_job.sh callers), e.g. "tilelang==0.1.9"
 [ -z "${EXTRA_PIP:-}" ] || uv pip install --system --no-deps $EXTRA_PIP
 export PYTHONPATH="/workspace:${PYTHONPATH:-}"

@@ -32,7 +32,7 @@ fi
 MAXCOST=$(python3 -c "print(round($TIMEOUT_MIN/60*$RATE,2))")
 
 JOB_CMD=(hf jobs run --detach --name sb-sft --flavor "$FLAVOR" --timeout "${TIMEOUT_MIN}m"
-  --secrets HF_TOKEN -e CODE_REPO="$CODE_REPO" -e DATA_REPO="$DATA_REPO" -e NPROC="$NGPU" -e EXTRA_PIP="${EXTRA_PIP:-}" -e HALO_OVERLAY="${HALO_OVERLAY:-0}" -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  --secrets HF_TOKEN -e CODE_REPO="$CODE_REPO" -e DATA_REPO="$DATA_REPO" -e NPROC="$NGPU" -e EXTRA_PIP="${EXTRA_PIP:-}" -e HALO_OVERLAY="${HALO_OVERLAY:-0}" -e HALO_TORCH_GATED_BACKWARD="${HALO_TORCH_GATED_BACKWARD:-0}" -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -v "$HERE:/jobs:ro" "$SFT_IMAGE" --
   bash /jobs/job_bootstrap.sh bash /jobs/sft_job_inner.sh "$CFG" "${EXTRA[@]}" "$@")
 
