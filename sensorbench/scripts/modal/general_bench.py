@@ -40,21 +40,26 @@ BUILD = "echo " + base64.b64encode(BUILD_SH.encode()).decode() + " | base64 -d |
 image = (modal.Image.from_registry(IMAGE, add_python="3.12").entrypoint([]).pip_install("modal==1.7.0").run_commands(BUILD)
          .add_local_dir(str(SRC), "/work/genbench"))
 lora_cache = modal.Volume.from_name("sb-lora-cache", create_if_missing=True)
+hf_cache = modal.Volume.from_name("sensorbench-hf-cache", create_if_missing=True)
 app = modal.App("sb-genbench", image=image)
 
 
-@app.function(volumes={"/var/tmp/sb_lora": lora_cache}, gpu=GPU, timeout=max(TIMEOUT_MIN, 1) * 60, cpu=8, memory=65536)
+@app.function(volumes={"/var/tmp/sb_lora": lora_cache, "/cache": hf_cache}, gpu=GPU, timeout=max(TIMEOUT_MIN, 1) * 60, cpu=8, memory=65536)
 def run_bench(model: str, adapters: str, hf_token: str, out_repo: str, limit: int) -> dict:
     ts = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     cmd = ["/work/evalenv/bin/python", "/work/genbench/run.py", "--base", model, "--adapters", adapters, "--out", "/tmp/gb_out",
            "--upload-repo", out_repo, "--upload-path", f"genbench/{ts}"] + (["--limit", str(limit)] if limit else [])
-    p = subprocess.Popen(cmd, env={**os.environ, "HF_TOKEN": hf_token, "SB_VOLUME_COMMIT": "1", "HF_HUB_DISABLE_XET": "1", "HF_HUB_DOWNLOAD_TIMEOUT": "60"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    p = subprocess.Popen(cmd, env={**os.environ, "HF_TOKEN": hf_token, "SB_VOLUME_COMMIT": "1", "HF_HUB_DISABLE_XET": "1", "HF_HOME": "/cache/hf", "HF_HUB_CACHE": "/cache/hf/hub", "VLLM_ENGINE_READY_TIMEOUT_S": "1800", "HF_HUB_DOWNLOAD_TIMEOUT": "60"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     result = ""
     for line in p.stdout:
         print(line, end="", flush=True)
         if line.startswith("GENBENCH_JSON:"):
             result = line.strip()
-    return {"rc": p.wait(), "result": result}
+    rc = p.wait()
+    # commit from the container's own python (it has modal/grpclib; the eval venv, where run.py runs, does not)
+    lora_cache.commit()
+    hf_cache.commit()
+    return {"rc": rc, "result": result}
 
 
 @app.local_entrypoint()

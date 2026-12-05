@@ -11,6 +11,8 @@ import os
 import re
 import shlex
 import subprocess
+import sys
+import time
 
 import modal
 
@@ -41,6 +43,27 @@ fi
 BUILD = "echo " + base64.b64encode(BUILD_SH.encode()).decode() + " | base64 -d | bash"
 image = modal.Image.from_registry(IMAGE, add_python="3.12").entrypoint([]).pip_install("modal==1.7.0").run_commands(BUILD)
 app = modal.App("sb-eval", image=image)
+# Persistent cache: base model weights (HF hub cache) + LoRA adapters (LORA_DIR) survive across runs.
+CACHE = "/cache"
+hf_cache = modal.Volume.from_name("sensorbench-hf-cache", create_if_missing=True)
+
+# Parallel prefetch of base model + adapters into the volume (runs on the eval venv; no-op for files already cached).
+PREFETCH = r'''
+import os, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from huggingface_hub import snapshot_download as d
+base = sys.argv[1]
+jobs = [(base, None)]
+for e in filter(None, (x.strip() for x in os.environ.get("LORA_ADAPTERS", "").split(","))):
+    name, repo = e.split("=", 1)
+    jobs.append((repo, os.path.join(os.environ["LORA_DIR"], name)))
+def go(j):
+    t = time.time()
+    d(repo_id=j[0], local_dir=j[1], max_workers=16)
+    print(f"[prefetch] {j[0]} done in {time.time()-t:.0f}s", flush=True)
+with ThreadPoolExecutor(len(jobs)) as ex:
+    list(ex.map(go, jobs))
+'''
 
 # Same body as the HF job, minus venv creation (done in the image).
 RUN = r'''
@@ -58,9 +81,18 @@ bash sensorbench/scripts/eval.sh "$@"
 '''
 
 
-@app.function(gpu=GPU, timeout=max(TIMEOUT_MIN, 1) * 60, cpu=8, memory=65536)
+@app.function(volumes={CACHE: hf_cache}, gpu=GPU, timeout=max(TIMEOUT_MIN, 1) * 60, cpu=8, memory=65536)
 def run_eval(model: str, eval_args: list[str], env: dict) -> dict:
-    full_env = {**os.environ, **env}
+    t0 = time.time()
+    full_env = {**os.environ, **env, "HF_HOME": f"{CACHE}/hf", "HF_HUB_CACHE": f"{CACHE}/hf/hub", "LORA_DIR": f"{CACHE}/sb_lora",
+                "HF_HUB_DISABLE_XET": "1", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HUB_DOWNLOAD_TIMEOUT": "60",
+                "VLLM_ENGINE_READY_TIMEOUT_S": "1800"}
+    print(f"[modal] container start; prefetching model + adapters into volume {CACHE}", flush=True)
+    pf = subprocess.run(["/work/evalenv/bin/python", "-c", PREFETCH, model], env=full_env)
+    hf_cache.commit()
+    print(f"[modal] prefetch rc={pf.returncode}, volume committed after {time.time()-t0:.0f}s", flush=True)
+    if pf.returncode != 0:
+        return {"rc": 3, "result": "", "msg": "prefetch of model/adapters failed"}
     cmd = ["bash", "-c", RUN, "eval_job", model, "--out", "/tmp/sb_eval_out", *eval_args]
     p = subprocess.Popen(cmd, env=full_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     result = ""
@@ -84,3 +116,6 @@ def main():
     out = run_eval.remote(model, eval_args, env)
     print("MODAL_RC:", out["rc"])
     print(out["result"] or "NO RESULT_JSON LINE")
+    if out["rc"] != 0 or not out["result"]:
+        print("MODAL_FAILED: " + (out.get("msg") or "eval exited non-zero or printed no result (vLLM died or never became healthy?)"), file=sys.stderr)
+        sys.exit(1)
