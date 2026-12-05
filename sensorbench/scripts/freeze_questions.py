@@ -18,6 +18,7 @@ import ast
 import hashlib
 import io
 import json
+import re
 import random
 import shutil
 import sys
@@ -69,6 +70,11 @@ def files_sha(files: dict) -> str:
     for name in sorted(files):
         h.update(name.encode("utf-8") + b"\0" + files[name].encode("utf-8") + b"\0")
     return h.hexdigest()
+
+
+def prompt_tokens(text: str) -> frozenset:
+    """Token set of a prompt, for the near-duplicate check (Jaccard)."""
+    return frozenset(re.findall(r"[a-z0-9_.]+", text.lower()))
 
 
 def read_jsonl(p: Path) -> list[dict]:
@@ -328,10 +334,12 @@ def weak_types(raw_dir: Path) -> dict[str, tuple[int, int]]:
 # ---------------------------------------------------------------- leakage
 def eval_keys(log: list) -> dict:
     """Gather every eval/held-out item we can see: tars, audit sets, and the regenerated eval/fresh/unseen splits."""
-    keys = {"ids": set(), "tseed": set(), "files": set(), "pf": set(), "sources": collections.Counter()}
+    keys = {"ids": set(), "tseed": set(), "files": set(), "pf": set(), "sources": collections.Counter(),
+            "prompts": []}  # (item id, prompt tokens) for the near-duplicate check
 
     def add(src: str, item_id: str, template: str, seed, prompt: str, files: dict | None):
         keys["ids"].add(item_id)
+        keys["prompts"].append((item_id, prompt_tokens(prompt)))
         keys["tseed"].add((template, int(seed) if seed is not None else None))
         if seed is not None and int(seed) < EVAL_SEED_FLOOR:
             log.append({"id": item_id, "event": "eval_source_seed_below_floor", "source": src})
@@ -495,15 +503,20 @@ def rl_split(items: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 # ---------------------------------------------------------------- output
+def add_items_to_tar(tf: tarfile.TarFile, items: list[dict]) -> None:
+    """Add each item's files as items/<id>/<name> (the paths public_row() points to)."""
+    for it in items:
+        for name in sorted(it["files_text"]):
+            data = it["files_text"][name].encode("utf-8")
+            info = tarfile.TarInfo(name=f"items/{it['id']}/{name}")
+            info.size = len(data)
+            info.mtime = 0
+            tf.addfile(info, io.BytesIO(data))
+
+
 def write_tar(path: Path, items: list[dict]) -> None:
     with tarfile.open(path, "w") as tf:
-        for it in items:
-            for name in sorted(it["files_text"]):
-                data = it["files_text"][name].encode("utf-8")
-                info = tarfile.TarInfo(name=f"items/{it['id']}/{name}")
-                info.size = len(data)
-                info.mtime = 0
-                tf.addfile(info, io.BytesIO(data))
+        add_items_to_tar(tf, items)
 
 
 def public_row(it: dict) -> dict:
