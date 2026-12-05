@@ -124,6 +124,13 @@ vllm_serve_extra_flags() {
   [ ${#words[@]} -eq 0 ] || printf '%s\n' "${words[@]}"
 }
 
+# vllm_speculative_flags -> prints --speculative-config with the JSON in VLLM_SPECULATIVE_CONFIG (e.g.
+# '{"method":"mtp","num_speculative_tokens":2}' for the MTP head a Qwen3.5 checkpoint ships). Unset = nothing.
+vllm_speculative_flags() {
+  [ -n "${VLLM_SPECULATIVE_CONFIG:-}" ] || return 0
+  printf '%s\n' --speculative-config "$VLLM_SPECULATIVE_CONFIG"
+}
+
 # keep_reasoning_flags -> prints --keep_reasoning when earlier turns' reasoning goes back into the context. Default:
 # on whenever a reasoning parser is active (interleaved-thinking models such as Qwen3.5). SB_KEEP_REASONING=1 / 0
 # forces it on / off. Instruct runs have no reasoning parser, so they print nothing and stay unchanged.
@@ -273,11 +280,13 @@ else
   fi
   mapfile -t TOOL_FLAGS < <(vllm_tool_parser_flags)
   mapfile -t SERVE_EXTRA < <(vllm_serve_extra_flags)
+  mapfile -t SPEC_FLAGS < <(vllm_speculative_flags)
   echo "[eval.sh] serving $MODEL${LORA_ARGS[0]:+ with LoRA ${LORA_ARGS[*]}} (log: $VLLM_LOG)"
   setsid vllm serve "$MODEL" --port "$PORT" --served-model-name "$MODEL" --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" \
     --enable-auto-tool-choice ${TOOL_FLAGS[@]+"${TOOL_FLAGS[@]}"} --gpu-memory-utilization "${GPU_UTIL:-0.85}" \
     ${REASONING_FLAGS[@]+"${REASONING_FLAGS[@]}"} \
     ${SERVE_EXTRA[@]+"${SERVE_EXTRA[@]}"} \
+    ${SPEC_FLAGS[@]+"${SPEC_FLAGS[@]}"} \
     ${VLLM_LORA_FLAGS[@]+"${VLLM_LORA_FLAGS[@]}"} >"$VLLM_LOG" 2>&1 &
   VPID=$!
   for i in $(seq 1 240); do   # up to 20 min
