@@ -27,6 +27,15 @@ from sensorbench.sandbox import SandboxInfraError, harden_paths, make_sandbox
 DEFAULT_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}
 
 
+def reasoning_tokens_of(resp: Any) -> int:
+    """Reasoning tokens vLLM reports when a ``--reasoning-parser`` is active (0 without one).
+
+    With a reasoning parser, ``usage.completion_tokens`` counts reasoning + visible answer and
+    ``usage.completion_tokens_details.reasoning_tokens`` counts the reasoning part alone."""
+    details = getattr(getattr(resp, "usage", None), "completion_tokens_details", None)
+    return int(getattr(details, "reasoning_tokens", 0) or 0)
+
+
 class ContextOverflow(Exception):
     """Prompt no longer fits the model's context: a wrong answer (episode never finished), not an infra failure."""
 
@@ -96,6 +105,9 @@ def add_turn_reminders(messages: list[dict], max_turns: int, forced_final: bool 
 
 
 def assistant_to_dict(msg: Any) -> dict:
+    # reasoning_content (thinking models under vLLM's --reasoning-parser) is deliberately NOT copied:
+    # the reasoning stays hidden — it is never sent back in later turns' context and never graded;
+    # only the visible content and the hermes-parsed tool calls enter the conversation.
     calls = []
     for tc in getattr(msg, "tool_calls", None) or []:
         calls.append({"id": tc.id, "type": "function",
@@ -151,6 +163,7 @@ def aggregate(records: list[dict], heldout: set[str] | None = None) -> dict:
         "avg_tool_calls": _mean(r["n_tool_calls"] for r in records),
         "avg_tool_errors": _mean(r["n_errors"] for r in records),
         "avg_completion_tokens": _mean(r["completion_tokens"] for r in records),
+        "avg_reasoning_tokens": _mean(float(r.get("reasoning_tokens") or 0) for r in records),
         "failures": {"total": sum(fails.values()), **fails},
     }
 
@@ -169,6 +182,7 @@ def format_table(summary: dict) -> str:
     lines.append(row("seen templates", summary["seen_templates"]))
     lines.append(f"format_ok {summary['format_ok_rate']*100:.1f}%  tool_calls {summary['avg_tool_calls']:.2f}  "
                  f"tool_errors {summary['avg_tool_errors']:.2f}  completion_tokens {summary['avg_completion_tokens']:.0f}  "
+                 f"reasoning_tokens {summary['avg_reasoning_tokens']:.0f}  "
                  f"failures {summary['failures']}")
     return "\n".join(lines)
 
@@ -178,7 +192,7 @@ def format_table(summary: dict) -> str:
 # --------------------------------------------------------------------------------------------------------------
 async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, loop) -> tuple[dict, list[dict]]:
     sampling = {"temperature": args.temperature, "top_p": args.top_p, "max_tokens": args.max_tokens}
-    state = {"tokens": 0, "last": [], "finish": []}
+    state = {"tokens": 0, "reasoning_tokens": 0, "last": [], "finish": [], "reasoning": []}
     system_prompt = prompts.PROMPT_VARIANTS[getattr(args, "prompt_variant", "default")]
     reminder = getattr(args, "turn_reminder", False)
     force_final = getattr(args, "final_answer_on_limit", False)
@@ -192,6 +206,9 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
                     model=args.model, messages=messages, seed=seed * 100_003 + idx,
                     timeout=args.request_timeout, **kw, **sampling)
                 state["tokens"] += getattr(resp.usage, "completion_tokens", 0) or 0
+                rtok = reasoning_tokens_of(resp)
+                state["reasoning_tokens"] += rtok
+                state["reasoning"].append(rtok)
                 state["finish"].append(getattr(resp.choices[0], "finish_reason", None))
                 return assistant_to_dict(resp.choices[0].message)
             except Exception as exc:  # noqa: BLE001
@@ -240,16 +257,18 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         "tier": item.get("tier"), "schema_id": item.get("schema_id"), "objective": float(objective),
         "completed": bool(completed), "format_ok": bool(stats.get("format_ok")),
         "n_tool_calls": stats.get("n_tool_calls", 0), "n_errors": stats.get("n_errors", 0),
-        "completion_tokens": state["tokens"], "failure": failure, "error": err,
+        "completion_tokens": state["tokens"], "reasoning_tokens": state["reasoning_tokens"], "failure": failure, "error": err,
         "forced_final": forced,
     }
     if reminder:
         messages = add_turn_reminders(messages, args.max_turns, force_final)
     messages = [dict(m) for m in messages]
     fin = iter(state["finish"])
-    for m in messages:  # one finish_reason per completion, in order ("length" = cut off at max_tokens)
+    rfin = iter(state["reasoning"])
+    for m in messages:  # one finish_reason / reasoning_tokens per completion, in order ("length" = cut off at max_tokens)
         if m.get("role") == "assistant":
             m["finish_reason"] = next(fin, None)
+            m["reasoning_tokens"] = next(rfin, None)
     traj = {**rec, "forced_final": forced, "gold": item.get("answer"), "messages": messages}
     return rec, [traj]
 

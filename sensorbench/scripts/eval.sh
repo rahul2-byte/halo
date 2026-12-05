@@ -17,6 +17,10 @@
 # started here; the endpoint must serve <hf_model_id> under that exact name. Launch it like this:
 #   vllm serve <hf_model_id> --port 8000 --served-model-name <hf_model_id> --max-model-len 32768 \
 #     --enable-auto-tool-choice --tool-call-parser hermes --gpu-memory-utilization 0.85
+# Thinking models (Qwen3-*-Thinking): also set VLLM_REASONING_PARSER=qwen3 (or deepseek_r1, whichever this
+# vLLM build lists) — eval.sh then adds --reasoning-parser <name> to the serve line; the hermes tool-call
+# parser is unchanged. The reasoning is kept hidden: run_eval never sends reasoning_content back in later
+# turns and grades only the visible final answer + tool calls (it does count reasoning tokens per turn).
 # Model and seed go in as arguments: first arg = model, --seeds 0,1,2 (sampling seeds), --fresh-seed S (data seed for
 # --split fresh). Wall clock is capped at EVAL_DEADLINE_S (default 6600 s, under the 2 h limit); partial results are
 # written if it is hit. Episodes run concurrently (run_eval --concurrency, default 32); models/variants run one after
@@ -94,6 +98,16 @@ parse_lora_adapters() {
     seen="$seen$name "
     echo "$name $repo"
   done
+}
+
+# vllm_reasoning_flags -> prints the vLLM reasoning-parser flags for VLLM_REASONING_PARSER (nothing when unset).
+# Thinking models (e.g. Qwen3-*-Thinking) need --reasoning-parser so vLLM splits the chain of thought into
+# message.reasoning_content and keeps the visible answer + hermes-parsed tool calls in content/tool_calls.
+# Instruct models leave VLLM_REASONING_PARSER unset: the flag list stays empty and the serve line is unchanged.
+vllm_reasoning_flags() {
+  local p="${VLLM_REASONING_PARSER:-}"
+  [ -n "$p" ] || return 0
+  printf '%s\n' --reasoning-parser "$p"
 }
 
 # write_sweep_summary OUT "name:rc" ... -> writes OUT/sweep_summary.json and prints SWEEP_RESULT_JSON: (rc "skip" = not run)
@@ -226,9 +240,15 @@ if [ -n "${VLLM_SERVER_URL:-}" ]; then
 else
   VLLM_LOG="$OUT/vllm.log"
   BASE_URL="http://localhost:$PORT/v1"
+  mapfile -t REASONING_FLAGS < <(vllm_reasoning_flags)
+  if [ ${#REASONING_FLAGS[@]} -gt 0 ]; then
+    echo "[eval.sh] reasoning parser ${REASONING_FLAGS[*]}; choices supported by this vLLM build:"
+    vllm serve --help 2>&1 | grep -i -A8 'reasoning.parser' || true
+  fi
   echo "[eval.sh] serving $MODEL${LORA_ARGS[0]:+ with LoRA ${LORA_ARGS[*]}} (log: $VLLM_LOG)"
   setsid vllm serve "$MODEL" --port "$PORT" --served-model-name "$MODEL" --max-model-len "${VLLM_MAX_MODEL_LEN:-32768}" \
     --enable-auto-tool-choice --tool-call-parser hermes --gpu-memory-utilization "${GPU_UTIL:-0.85}" \
+    ${REASONING_FLAGS[@]+"${REASONING_FLAGS[@]}"} \
     ${VLLM_LORA_FLAGS[@]+"${VLLM_LORA_FLAGS[@]}"} >"$VLLM_LOG" 2>&1 &
   VPID=$!
   for i in $(seq 1 240); do   # up to 20 min

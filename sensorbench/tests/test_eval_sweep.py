@@ -83,6 +83,17 @@ def test_summary_records_cost_columns(tmp_path):
     assert row["avg_tool_calls"] == 3.5 and row["avg_completion_tokens"] == 1200.0 and row["status"] == "ok"
 
 
+def test_vllm_reasoning_flags():
+    # unset (instruct models): no flags, the serve line is unchanged
+    r = _bash("vllm_reasoning_flags")
+    assert r.returncode == 0 and r.stdout == ""
+    # set (thinking models): --reasoning-parser <name>, one word per line
+    r = _bash("vllm_reasoning_flags", VLLM_REASONING_PARSER="qwen3")
+    assert r.returncode == 0 and r.stdout.split() == ["--reasoning-parser", "qwen3"]
+    r = _bash("vllm_reasoning_flags", VLLM_REASONING_PARSER="deepseek_r1")
+    assert r.stdout.split() == ["--reasoning-parser", "deepseek_r1"]
+
+
 def test_upload_prefix_is_split():
     import importlib.util
     spec = importlib.util.spec_from_file_location("upload_run", EVAL_SH.parent / "hf_jobs" / "upload_run.py")
