@@ -131,6 +131,32 @@ def encode_tools(row: dict) -> dict:
     return {**row, "tools": t if t is None or isinstance(t, str) else json.dumps(t)}
 
 
+STUDENTS = ("qwen3.5",)
+
+
+def to_student(row: dict, student: str | None) -> dict:
+    """Rows in a student's chat-template form. None keeps the rows as they are.
+
+    qwen3.5 (Qwen3.5-4B's hub template, identical to jinja-templates/qwen3/qwen3.5-native.jinja) reads an assistant
+    turn's reasoning from `reasoning_content` and renders `<think>\\n{reasoning}\\n</think>\\n\\n{content}` for every
+    assistant turn after the last user turn. So `reasoning` is renamed, and a turn without reasoning gets no key:
+    the template then writes the empty think block that generation starts with. The input row is not mutated.
+    """
+    if student is None:
+        return row
+    if student != "qwen3.5":
+        raise ValueError(f"unknown student {student!r}; choose from {STUDENTS}")
+    messages = []
+    for m in row["prompt"]:
+        if m.get("role") == "assistant" and "reasoning" in m:
+            reasoning = m["reasoning"]
+            m = {k: v for k, v in m.items() if k != "reasoning"}
+            if reasoning:
+                m["reasoning_content"] = reasoning
+        messages.append(m)
+    return {**row, "prompt": messages}
+
+
 def read_jsonl(p: Path) -> list[dict]:
     return [decode_tools(json.loads(l)) for l in p.read_text().splitlines() if l.strip()]
 
@@ -501,7 +527,8 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
           exclude_ids: list[Path] | None = None, exclude_all_ids: list[Path] | None = None,
           real_items: Path | None = None, tokenizer: str | None = None,
           sample_rows: int | None = None, drop_sources: list[str] | None = None, no_real: bool = False,
-          tag: str | None = None, drop_rows: list[Path] | None = None, frozen: Path | None = None) -> dict:
+          tag: str | None = None, drop_rows: list[Path] | None = None, frozen: Path | None = None,
+          student: str | None = None) -> dict:
     """Build the final SFT set: all trace sources normalised to one env setting, real share balanced to
     --real-frac, replay mixed in at --replay-frac, validation split by item id. Writes sft_final_t{N}.jsonl,
     val_final_t{N}.jsonl and manifest_t{N}.json under ``out`` (with ``_{tag}`` before the extension when
@@ -620,8 +647,8 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
         rp["by_source"] = dict(sorted(Counter(r.get("source") for r in replay_rows).items()))
         rp["by_license"] = dict(sorted(Counter(r.get("license") for r in replay_rows).items()))
         replay_rows = [replay_row(r) for r in replay_rows]
-    clean = lambda rs: [{k: r[k] for k in ROW_KEYS} for r in rs]
-    train_rows = clean(train) + replay_rows
+    clean = lambda rs: [to_student({k: r[k] for k in ROW_KEYS}, student) for r in rs]
+    train_rows = clean(train) + clean(replay_rows)
     random.Random(seed).shuffle(train_rows)
     val_rows = clean(val)
     out = Path(out)
@@ -632,7 +659,7 @@ def final(paths: dict[str, Path], out: Path, *, max_turns: int, sci_libs: bool =
     dump(f"val_final_t{max_turns}{sfx}.jsonl", val_rows)
     n_real_main = sum(r["_src"] == "real" for r in main_rows)
     man = {
-        "max_turns": max_turns, "sci_libs": sci_libs, "variant": variant, "seed": seed, "max_tokens": max_tokens,
+        "max_turns": max_turns, "sci_libs": sci_libs, "variant": variant, "seed": seed, "max_tokens": max_tokens, "student": student,
         "max_paths_per_item": max_paths, "val_frac": val_frac, "token_counter": tok_label,
         "tag": tag, "dropped_sources": sorted(drop), "sample_rows": samp,
         "eval_seed_floor": floor, "eval_seed_floor_modules": floor_mods,
@@ -703,6 +730,8 @@ def main(argv=None):
     f.add_argument("--no-real", action="store_true", help="same as --drop-source real; bypasses the real-fraction balancing and the real_min > 0 check")
     f.add_argument("--tag", default=None, help="output suffix: sft_final_t{N}_{tag}.jsonl, val_final_t{N}_{tag}.jsonl, manifest_t{N}_{tag}.json")
     f.add_argument("--out", required=True)
+    f.add_argument("--student", choices=STUDENTS, default=None,
+                   help="write rows in this student's chat-template form: qwen3.5 renames each assistant turn's reasoning to reasoning_content (turns without reasoning get an empty think block)")
     fz = f.add_mutually_exclusive_group()
     fz.add_argument("--frozen", default=None, metavar="DIR", help="frozen question set dir (default data/frozen_questions/v1 when it exists): refuse SensorBench rows that are not frozen SFT items with the frozen prompt")
     fz.add_argument("--no-frozen", action="store_true", help="turn the frozen-set guard off")
@@ -725,7 +754,7 @@ def main(argv=None):
                     exclude_all_ids=[rel(p) for p in a.exclude_all_ids if rel(p).exists()],
                     real_items=rel(a.real_items) if a.real_items and rel(a.real_items).exists() else None, tokenizer=a.tokenizer,
                     sample_rows=a.sample_rows, drop_sources=a.drop_source, no_real=a.no_real, tag=a.tag,
-                    drop_rows=[rel(p) for p in a.drop_rows], frozen=frozen)
+                    drop_rows=[rel(p) for p in a.drop_rows], frozen=frozen, student=a.student)
         res = {"out": str(rel(a.out)), "max_turns": mt, "sci_libs": sci, "rows": res["rows"], "items": res["items"],
                "real_fraction_nonreplay": res["real_fraction_nonreplay"], "replay": res["replay"], "token_counter": res["token_counter"],
                "tokens_train": res["tokens_train"], "val_item_overlap_with_train": res["val_item_overlap_with_train"]}

@@ -1,0 +1,81 @@
+# SensorBench SFT on the new base Qwen/Qwen3.5-4B (hybrid thinking): LoRA r64 on the teacher tool-use traces, same recipe
+# as qwen3-4b-sensorbench-sft.yaml except where Qwen3.5 needs otherwise.
+# Data: sft_job.sh uploads the traces to the private dataset repo under sft/ and sft_job_inner.sh downloads them to the
+# path below. Rows come from build_sft_mix.py `final --student qwen3.5`: each assistant turn carries `reasoning_content`
+# (the template renders it as the think block; a turn without reasoning gets the empty one).
+# Launch: sft_job.sh (NPROC from the flavor, e.g. h200x4 -> torchrun --nproc_per_node=4, FSDP2 data parallel).
+# Model: text_only_model loads the text tower (Qwen3_5ForCausalLM) and drops the vision tower. Halo's refusal covers
+# freeze_vision_tower with adapters, so the text-only load is the way to keep the vision tower out of a LoRA run
+# (agent-docs/models/qwen3_5.md, "Model loading").
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3.5-4B
+text_only_model: true
+
+# --- Dataset ---
+dataset: /workspace/data/sensorbench_sft/sft/sft_traces.jsonl
+conversation_field: prompt
+tools_field: tools
+train_on_completions_only: true            # loss on assistant turns: reasoning, content and tool calls; not prompts or tool output
+assistant_message_template: "<|im_start|>assistant\n"
+test_size: 0.05                            # ~5% of items held out for eval loss
+pad_token: <|endoftext|>
+eos_token: <|im_end|>
+
+# --- LoRA ---
+# Full-attention layers (every 4th) use q/k/v/o; the Gated DeltaNet layers use in_proj_qkv/z/b/a and out_proj (names from
+# transformers' modeling_qwen3_5.py); the MLP in every layer uses gate/up/down. Halo's Qwen3.8 LoRA recipe uses the same
+# GatedDeltaNet names.
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj_qkv
+- in_proj_z
+- in_proj_b
+- in_proj_a
+- out_proj
+- gate_proj
+- up_proj
+- down_proj
+
+# --- Training ---
+seed: 42
+num_train_epochs: 3.0
+per_device_train_batch_size: 1             # one packed row (up to 32k tokens) per GPU per micro-batch
+gradient_accumulation_steps: 1             # 4 GPUs x 1 x 1 = 4 packed rows per optimizer step, as the 1-GPU run did (1 x 4)
+per_device_eval_batch_size: 1
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.0e-4
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Sequence length & packing ---
+# Rows longer than max_length are DROPPED, not truncated; sft_config_check.py prints the count.
+max_length: 32768
+packing: true
+
+# --- Output / checkpoints (never "no": the job can die) ---
+output_dir: /workspace/out/sensorbench-q35-sft
+eval_strategy: steps
+eval_steps: 50
+save_strategy: steps
+save_steps: 50
+save_total_limit: 3
+save_only_model: true
+push_to_hub: true
+hub_model_id: rahulsingh22/sensorbench-q35-sft
+hub_private_repo: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data loading ---
+dataloader_num_workers: 2
