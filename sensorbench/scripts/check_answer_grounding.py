@@ -15,7 +15,8 @@ grounded when the answer value can be found in the tool outputs:
     or equal to a printed number rounded to the answer's decimal places;
   * strings / dates / timestamps / labels: case-insensitive substring match, plus timestamp format variants
     ("2014-04-14" inside "2014-04-14 00:00:00+00:00", "T" vs space, trailing "Z" vs "+00:00", tz-aware equality
-    to the second);
+    to the second), plus a date shown as separate year / month / day columns (groupby row "2013 3 26 ...",
+    "(2013, 3, 26)");
   * lists / dicts: every element must be grounded.
 
 Outputs (under --out-dir, default data/answer_grounding):
@@ -131,6 +132,22 @@ def _ts_variants(s: str) -> set[str]:
     return out
 
 
+DATE_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
+DATE_SEP = r"[\s,/\-'\"()\[\]]+"
+
+
+def date_as_columns(v: str, blob: str) -> bool:
+    """A plain date answer "YYYY-MM-DD" shown by the tool as separate year / month / day values: a groupby table
+    row ``2013 3     26   24  182.95``, a tuple / index ``Name: (2013, 3, 26)``, or ``2013-3-26`` (month and day
+    with or without leading zeros)."""
+    m = DATE_RE.fullmatch(v.strip())
+    if not m:
+        return False
+    y, mo, d = m.group(1), int(m.group(2)), int(m.group(3))
+    pat = rf"(?<!\d){y}{DATE_SEP}0?{mo}{DATE_SEP}0?{d}(?!\d)"
+    return re.search(pat, blob) is not None
+
+
 def string_grounded(v: str, blob: str) -> bool:
     """Case-insensitive substring match of ``v`` in the tool outputs, plus timestamp format variants
     (date inside a full timestamp, 'T' vs space, 'Z' vs '+00:00', tz-aware equality to the second)."""
@@ -138,6 +155,8 @@ def string_grounded(v: str, blob: str) -> bool:
     for hay in _ts_variants(blob):
         if any(n in hay for n in needles):
             return True
+    if date_as_columns(v, blob):
+        return True
     vd = _parse_dt(v)
     if vd is not None:
         vs = _to_sec(vd)

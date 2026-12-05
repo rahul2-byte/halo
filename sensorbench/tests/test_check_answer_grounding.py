@@ -117,3 +117,15 @@ def test_run_writes_report_and_ungrounded_ids(tmp_path):
     assert "ungrounded: 1" in report and "u-x-000002" in report and "987654.321" in report
     assert "mean = 12.5" in report  # last tool output in the example
     assert "teacher" in report  # per-source table names the inferred source
+
+
+def test_date_as_separate_year_month_day_columns():
+    table = "year month day hour  PM2.5\n2013 3     26   24  182.958333\n2013 3     27   24  90.1"
+    assert grounded(row("a", [table], "2013-03-26"))
+    assert grounded(row("b", ["worst day\nName: (2013, 3, 26), dtype: float64"], "2013-03-26"))
+    assert grounded(row("c", ["idx ('2013', '03', '26')"], "2013-03-26"))
+    assert grounded(row("d", ["2013-3-26 mean 5"], "2013-03-26"))
+    # different day / digits glued to a longer number are not matches
+    assert not grounded(row("e", ["2013 3     27   24  182.9"], "2013-03-26"))
+    assert not grounded(row("f", ["2013 3     267   24  1.0"], "2013-03-26"))
+    assert not grounded(row("g", ["12013 3 26 5"], "2013-03-26"))
