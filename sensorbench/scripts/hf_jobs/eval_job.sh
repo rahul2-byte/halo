@@ -15,6 +15,7 @@ VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
 FLAVOR="${FLAVOR:-rtx-pro-6000}"; TIMEOUT="${TIMEOUT:-45m}"
 case "$FLAVOR" in rtx-pro-6000|l40sx1) ;; *) echo "eval_job.sh: FLAVOR must be rtx-pro-6000 or l40sx1" >&2; exit 1;; esac
 echo "MAX COST: ${TIMEOUT} x \$$(flavor_rate "$FLAVOR")/h (${FLAVOR})"
+spend_guard_check "$(python3 -c "print(round(${TIMEOUT%m}/60*$(flavor_rate "$FLAVOR"),2))")"
 JOB_ENV=(-e CODE_REPO="$CODE_REPO"); NAME=sb-eval
 [ -n "${LORA_ADAPTERS:-}" ] && { JOB_ENV+=(-e LORA_ADAPTERS="$LORA_ADAPTERS"); NAME=sb-eval-sweep; echo "LoRA sweep: $LORA_ADAPTERS"; }
 for v in EVAL_VARIANTS SKIP_BASE RUN_MODELS ITEMS_TAR VLLM_MAX_MODEL_LEN; do if [ -n "${!v:-}" ]; then JOB_ENV+=(-e "$v=${!v}"); fi; done

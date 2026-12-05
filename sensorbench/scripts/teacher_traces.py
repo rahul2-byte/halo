@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from sensorbench import prompts  # noqa: E402
+from sensorbench import prompts, spend_guard  # noqa: E402
 from sensorbench.scripts import llm_models  # noqa: E402
 from sensorbench.env import grade_final, run_episode, tool_schema  # noqa: E402
 from sensorbench.eval.run_eval import add_turn_reminders, forbidden_train_templates  # noqa: E402
@@ -454,7 +454,14 @@ def main(argv=None) -> dict:
     prior = json.loads(prior_path.read_text()) if prior_path.exists() else None
     print(f"[teacher] settings: max_turns={args.max_turns} prompt_variant={args.prompt_variant} turn_reminder={args.turn_reminder} "
           f"final_answer_on_limit={args.final_answer_on_limit} stateful_sandbox={args.stateful_sandbox}", flush=True)
-    print(f"[teacher] ESTIMATE: {json.dumps(estimate_cost(len(todo), price, prior, args.max_requests))}", flush=True)
+    est = estimate_cost(len(todo), price, prior, args.max_requests)
+    print(f"[teacher] ESTIMATE: {json.dumps(est)}", flush=True)
+    planned = args.max_usd if args.max_usd is not None else (est["est_usd"] or 0.0) * args.paths
+    try:  # refuse the batch if it could push the provider past 80% of its credit
+        left = spend_guard.check(args.provider, planned)
+    except spend_guard.SpendLimitError as e:
+        sys.exit(f"[teacher] SPEND GUARD refused: {e}")
+    print(f"[teacher] spend guard ok: planned ${planned:.2f}, ${left:.2f} left before the 80% limit", flush=True)
 
     client = primary_client
     budget, sandbox = Budget(args.max_requests, args.max_usd), make_sandbox(args.sandbox)

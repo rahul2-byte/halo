@@ -8,6 +8,8 @@ export IMAGE="${IMAGE:-public.ecr.aws/whitecircle/halo:hopper-1.3.0}"
 export SB_NS="${SB_NS:-rahulsingh22}"
 export CODE_REPO="${CODE_REPO:-$SB_NS/sensorbench-code}"
 hf() { uvx --from "huggingface_hub>=1.8.0" hf "$@"; }
+# Refuse a launch whose max cost (USD) could push HF Jobs past 80% of its credit (sensorbench/spend_guard.py).
+spend_guard_check() { PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -m sensorbench.spend_guard check "HF Jobs" "$1"; }
 
 # Per-flavor knobs ($/h from `hf jobs hardware`). Every job picks its own flavor, rate, image and attention.
 flavor_rate() { case "$1" in h200) echo 5;; rtx-pro-6000) echo 2.75;; a100-large) echo 2.5;; l40sx1) echo 1.8;; a10g-large) echo 1.5;;

@@ -24,6 +24,7 @@ JOB_CMD=(hf jobs run --detach --name sb-sft --flavor "$FLAVOR" --timeout "${TIME
 
 echo "MAX COST: ${TIMEOUT_MIN} min / 60 x \$${RATE}/h = ~\$${MAXCOST} (one ${FLAVOR}, image ${SFT_IMAGE##*:}, attn ${ATTN_VAL:-yaml/auto}, max_steps ${MAX_STEPS:-yaml})"
 echo "traces: $TRACES ($(wc -l < "$TRACES") rows) -> $DATA_REPO:sft/sft_traces.jsonl (private)"
+spend_guard_check "$MAXCOST"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY RUN, nothing uploaded or launched. Command (token passed by name only, never printed):"
   printf '%q ' "${JOB_CMD[@]}"; echo

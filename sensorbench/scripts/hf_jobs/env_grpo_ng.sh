@@ -52,6 +52,8 @@ TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVO
   bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "${EXTRA[@]}" "$@")
 
 echo "MAX COST: ${TRAINER_MIN}/60 x \$${TRAINER_RATE}/h (trainer ${TRAINER_FLAVOR}) + ${VLLM_MIN}/60 x \$${VLLM_RATE}/h (vLLM ${VLLM_FLAVOR}) = ~\$${MAXCOST} (group ${GROUP}, order ${LAUNCH_ORDER}; trainer image ${TRAINER_IMAGE##*:}, attn ${ATTN_VAL:-yaml/auto}, max_steps ${MAX_STEPS:-yaml}, vllm util ${VLLM_UTIL})"
+GUARD_VLLM_RATE="$VLLM_RATE"; for f in $VLLM_FALLBACK_FLAVORS; do r="${VLLM_RATE_SET:-$(flavor_rate "$f")}"; GUARD_VLLM_RATE=$(python3 -c "print(max($GUARD_VLLM_RATE,$r))"); done
+spend_guard_check "$(python3 -c "print(round($TRAINER_MIN/60*$TRAINER_RATE+$VLLM_MIN/60*$GUARD_VLLM_RATE,2))")"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY RUN, nothing launched. Commands (token passed by name only, never printed):"
   echo "# launch order: ${LAUNCH_ORDER}; vLLM fallbacks if refused (trainer-first only): ${VLLM_FALLBACK_FLAVORS}"
