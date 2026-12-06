@@ -109,13 +109,18 @@ context_fields: [files, id, template]
 
 rollout_actor_budget: 64
 rollout_temperature: 0.7
+# The trainer scores the full softmax, so rollouts sample from it too (top-p < 1 would make sampler and trainer
+# disagree). The eval keeps its own top-p 0.8.
+rollout_top_p: 1.0
 rollout_max_tokens: 8192               # per turn, as the eval
 max_train_row_tokens: 32768            # total sequence cap for a trained row
 rollout_max_episode_tokens: 14336      # generated-token budget per episode; the trajectory stops growing at it. Served with --max-model-len 32768
 rollout_thinking: true                 # Qwen3.5 hybrid thinking, as the eval
 
 num_generations: 4
-max_steps: 60
+# 465 rows / 8 prompts = 58 batches per epoch. Resume starts at global step 10, so 57 stops before the epoch wraps
+# (steps 59+ would re-use rows) and at a multiple of save_steps (3).
+max_steps: 57
 seed: 42
 epsilon: 0.2
 epsilon_high: 0.28                     # clip-higher (DAPO, Yu et al. 2025): the PPO clip's upper bound

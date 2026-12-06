@@ -72,7 +72,7 @@ def test_c2b_config_carries_the_fixes_and_lora_r64():
     assert int(values["warmup_steps"]) == 3
     assert int(values["save_steps"]) == 3
     assert int(values["save_total_limit"]) == 10
-    assert int(values["max_steps"]) == 60
+    assert int(values["max_steps"]) == 57
     assert values["hub_model_id"] == "rahulsingh22/sensorbench-q35-rl-c2b"
     assert int(values["lora_r"]) == 64 and int(values["lora_alpha"]) == 128
     assert values["model_name_or_path"] == "rahulsingh22/sensorbench-q35-rl-c1-merged"

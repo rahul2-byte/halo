@@ -21,6 +21,7 @@ from halo.environments.episodes.episode_keys import (
 from halo.environments.episodes.episode_scoring import REWARD_PENDING_KEY, EpisodeGrade, EpisodeScoringMixin
 from halo.environments.episodes.messages import EnvStep, Message, StepOutcome, Trajectory, engine_view
 from halo.environments.episodes.reasoning_effort import REASONING_BUDGET_KEY, REASONING_PRICE_KEY, EffortProfilesMixin
+from halo.environments.episodes.truncation_causes import cause_indicators, truncation_cause
 from halo.environments.episodes.turn_recovery import (
     EMPTY_TURNS_KEY,
     LENGTH_CUTOFF_IN_CALL_TURNS_KEY,
@@ -208,6 +209,17 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         # Apart: a termination rate cannot tell a cut-off turn, or one stopped inside its reasoning, from an answer.
         for key in (LENGTH_CUTOFF_TURNS_KEY, LENGTH_CUTOFF_IN_CALL_TURNS_KEY, EMPTY_TURNS_KEY):
             metrics[f"episode/{key}"] = float(trajectory.info.get(key, 0))
+        cut_turns = trajectory.info.get(LENGTH_CUTOFF_TURNS_KEY, 0) + trajectory.info.get(
+            LENGTH_CUTOFF_IN_CALL_TURNS_KEY, 0
+        )
+        cause = truncation_cause(
+            truncated=bool(trajectory.truncated),
+            num_turns=trajectory.num_turns,
+            max_turns=self.max_turns,
+            budget_exhausted=bool(trajectory.info.get(OUTPUT_BUDGET_EXHAUSTED_KEY)),
+            cut_turns=cut_turns,
+        )
+        metrics.update({f"episode/{name}": value for name, value in cause_indicators(cause).items()})
         counted = [m for m in trajectory.messages if m.role == "assistant" and m.reasoning_tokens is not None]
         if counted:
             metrics["episode/thinking_cap_turns"] = float(sum(m.reasoning_capped for m in counted))

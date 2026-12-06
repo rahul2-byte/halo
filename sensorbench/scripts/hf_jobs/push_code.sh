@@ -21,6 +21,8 @@ HALO_OVERLAY=(
   halo/trainers/grpo/phase_timing.py
   halo/environments/rollouts/episode_loop.py
   halo/environments/episodes/messages.py
+  halo/environments/episodes/truncation_causes.py
+  halo/environments/environment_base.py
 )
 # Everything the snapshot holds. tests/ is the whole tree: the in-image guard's conftests import tests/common and
 # tests/gpu/manifest.py. docker/vllm and its two files are used by vllm_env.sh to build the rollout server in-job.
