@@ -205,12 +205,27 @@ if [ "${DRY_RUN:-0}" = 1 ]; then
 fi
 
 VID=""; TID=""; CANCEL_FAILED=0; CANCEL_TRIED=""
+# live_stage <job id>: the job's stage, re-read when it cannot be read (a stage that stays unreadable is returned as ERR).
+live_stage() {
+  local s n
+  for n in 1 2 3; do
+    s="$(job_stage "$1")"
+    [ "$s" = ERR ] || { echo "$s"; return 0; }
+    sleep 5
+  done
+  echo ERR
+}
+# cancel_all: cancels only the jobs still live. A job that has ended (a COMPLETED trainer) is never cancelled, since a
+# cancel would overwrite its final state. Each stage is read right before its cancel, not from the watch's last poll.
 # Every cancel is verified (job_watch.sh): all cancels are sent first, then all jobs are polled together (W2a).
 cancel_all() {
-  local j ids=()
+  local j s ids=()
   for j in "$TID" "$VID"; do
     [ -n "$j" ] || continue
-    CANCEL_TRIED="$CANCEL_TRIED $j"; ids+=("$j")
+    CANCEL_TRIED="$CANCEL_TRIED $j"
+    s="$(live_stage "$j")"
+    if job_terminal "$s"; then echo "not cancelled: $j already $s"; continue; fi
+    ids+=("$j")
   done
   [ "${#ids[@]}" -eq 0 ] || cancel_jobs_verified "${ids[@]}" || CANCEL_FAILED=1
 }
@@ -352,6 +367,9 @@ done
 cancel_all
 [ "$CANCEL_FAILED" = 0 ] || { echo "UNVERIFIED CANCEL: at least one job may still be running (see above); check hf jobs ps"; RC=4; }
 sleep 5
+final_trainer_stage="$([ -n "$TID" ] && job_stage "$TID" || echo none)"
+final_vllm_stage="$([ -n "$VID" ] && job_stage "$VID" || echo none)"
+echo "final stages: trainer=$final_trainer_stage vllm=$final_vllm_stage"
 [ -z "$VID" ] || { final_vllm="$(hf jobs logs "$VID" 2>&1)" || true; printf '%s\n' "$final_vllm" > "$RUNS/${TAG}_vllm.log"; }
 [ -z "$TID" ] || { final_trainer="$(hf jobs logs "$TID" 2>&1)" || true; printf '%s\n' "$final_trainer" > "$RUNS/${TAG}_trainer.log"; }
 echo "logs: $RUNS/${TAG}_{vllm,trainer}.log  (rc=$RC). Now run: hf jobs ps (must be empty); record real cost in runs/spend.json"

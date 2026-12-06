@@ -1227,3 +1227,21 @@ def test_the_counters_are_saved_and_restored_whether_or_not_the_run_prefetches(t
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="Known bug (c2, c2b): a cold round trains its batch synchronously and submits the same prompts, so the next "
+    "step trains them again and the dataset runs one batch behind. Needs the next batch drawn ahead of its step.",
+)
+def test_cold_start_trains_each_batch_once_in_order():
+    """Five steps over five batches, fed as the loop feeds them: every batch trains once, in order, none is skipped."""
+    batches = [[f"b{k}"] for k in range(1, 6)]
+    host = _Host()
+    for batch in batches:
+        host.round(batch)
+        if host._prefetch_input_queue.qsize():  # the worker takes this step's submission before the next step
+            host.worker_step()
+    trained = [rollout.split(":", 1)[1] for rnd in host.trained for rollout in rnd]
+    assert trained == [b[0] for b in batches]

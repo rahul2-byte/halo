@@ -373,7 +373,10 @@ def test_trainer_error_stage_stops_the_watch(env_dir):
                      **watch_env(env_dir, logs, STUB_TRAINER_STAGES="RUNNING,ERROR"))
     assert r.returncode == 1, r.stdout + r.stderr
     assert "WATCH STOP: trainer stage ERROR" in r.stdout, r.stdout
-    assert len(cancelled_ids(env_dir)) == 2
+    # The trainer ended in ERROR, so it is recorded as ended and not cancelled; the vLLM job is still live.
+    tid = role_id(env_dir, "trainer")
+    assert f"not cancelled: {tid} already ERROR" in r.stdout, r.stdout
+    assert cancelled_ids(env_dir) == [role_id(env_dir, "vllm")]
 
 
 def test_transient_inspect_failures_do_not_end_the_watch(env_dir):
@@ -539,3 +542,24 @@ def test_a_worst_case_above_cap_usd_is_refused(env_dir):
     r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", CAP_USD="1")
     assert r.returncode != 0 and "above CAP_USD" in r.stderr, r.stderr
     assert calls(env_dir) == []
+
+
+def test_a_completed_trainer_is_not_cancelled_but_a_live_vllm_job_is(env_dir):
+    r = run_launcher(env_dir, [SMOKE], timeout=60, STUB_TRAINER_STAGES="RUNNING,COMPLETED", STUB_VLLM_STAGES="RUNNING")
+    assert r.returncode == 0, r.stdout + r.stderr
+    tid, vid = role_id(env_dir, "trainer"), role_id(env_dir, "vllm")
+    assert not any(c[:2] == ["jobs", "cancel"] and c[2] == tid for c in calls(env_dir)), "a COMPLETED trainer got a cancel"
+    assert cancelled_ids(env_dir) == [vid]
+    assert f"not cancelled: {tid} already COMPLETED" in r.stdout, r.stdout
+    assert "final stages: trainer=COMPLETED vllm=CANCELED" in r.stdout, r.stdout
+
+
+def test_a_trainer_that_completes_before_the_cancel_is_not_cancelled(env_dir):
+    # The watch stops on a fault while the trainer still reads RUNNING; it completes before cancel_all reads it again.
+    logs = [PHASE_LINE.format(s=1) + RANK0_FAULT]
+    r = run_launcher(env_dir, [SMOKE], timeout=60,
+                     **watch_env(env_dir, logs, STUB_TRAINER_STAGES="RUNNING,COMPLETED", STUB_VLLM_STAGES="RUNNING"))
+    assert r.returncode == 1, r.stdout + r.stderr
+    tid, vid = role_id(env_dir, "trainer"), role_id(env_dir, "vllm")
+    assert f"not cancelled: {tid} already COMPLETED" in r.stdout, r.stdout
+    assert cancelled_ids(env_dir) == [vid]
