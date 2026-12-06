@@ -89,6 +89,7 @@ TRAINER_FLAVOR="${TRAINER_FLAVOR:-rtx-pro-6000}"; VLLM_FLAVOR="${VLLM_FLAVOR:-rt
 TRAINER_RATE="${TRAINER_RATE:-$(flavor_rate "$TRAINER_FLAVOR")}"
 VLLM_RATE_SET="${VLLM_RATE:-}"; VLLM_UTIL_SET="${VLLM_UTIL:-}"
 TRAINER_IMAGE="${IMAGE_OVERRIDE:-$(flavor_image "$TRAINER_FLAVOR")}"
+check_image "$TRAINER_IMAGE"   # an IMAGE= override must be digest-pinned and listed in images.lock
 EXTRA=(); ATTN_VAL="$(flavor_attn "$TRAINER_FLAVOR")"
 [ -z "$ATTN_VAL" ] || EXTRA+=(--attn_implementation="$ATTN_VAL")
 [ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
@@ -98,7 +99,11 @@ if [ -n "$MAX_STEPS_EFF" ]; then
   NEED_MIN=$(( MAX_STEPS_EFF * STEP_S_EST / 60 + 20 ))
   [ "$NEED_MIN" -le "$TRAINER_MIN" ] || echo "WARN: max_steps=$MAX_STEPS_EFF x STEP_S_EST=${STEP_S_EST}s + 20 min start-up = ~${NEED_MIN} min, above TRAINER_MIN=${TRAINER_MIN}: the trainer may time out before its last step (raise TRAINER_MIN, or set STEP_S_EST to the measured step time)." >&2
 fi
-VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
+VLLM_IMAGE_USER="${VLLM_IMAGE:-}"   # optional override; set_vllm resolves the locked image per flavor unless it is given
+# Compile caches (compile_cache.sh): the key is image digest + flavor + architecture, never the weights. The architecture
+# is the model family's name; a different model size needs its own MODEL_ARCH.
+MODEL_ARCH="${MODEL_ARCH:-qwen3_5_4b}"
+CACHE_REPO="${CACHE_REPO:-${SB_NS:-rahulsingh22}/sb-compile-cache}"
 # One source for the start model: the config's model_name_or_path (vLLM serves it, the trainer loads it).
 MODEL="$(grep -m1 "^model_name_or_path:" "$CFG_PATH" | sed "s/^model_name_or_path: *//; s/ *#.*//" || true)"
 [ -n "$MODEL" ] || { echo "no model_name_or_path in $CFG" >&2; exit 1; }
@@ -113,12 +118,16 @@ TAG="${TAG:-g1_env_grpo_smoke}"
 set_vllm() { # flavor
   VLLM_FLAVOR="$1"
   VLLM_RATE="${VLLM_RATE_SET:-$(flavor_rate "$VLLM_FLAVOR")}"
+  VLLM_IMAGE="${VLLM_IMAGE_USER:-$(python3 "$HERE/images.py" resolve vllm "$VLLM_FLAVOR")}"
+  check_image "$VLLM_IMAGE"
   case "$VLLM_FLAVOR" in l40sx1|a10g-large) _U=0.80;; *) _U=0.85;; esac   # 48/24 GB cards: leave room for NCCL weight-sync buffers
   VLLM_UTIL="${VLLM_UTIL_SET:-$_U}"
   MAXCOST=$(python3 -c "print(round($TRAINER_MIN/60*$TRAINER_RATE+$VLLM_MIN/60*$VLLM_RATE,2))")
   VLLM_CMD=(hf jobs run --detach --name "${TAG}-vllm" --flavor "$VLLM_FLAVOR" --timeout "${VLLM_MIN}m"
     --network-group "$GROUP" --network-alias vllm -e VLLM_SERVER_DEV_MODE=1 --secrets HF_TOKEN
-    "$VLLM_IMAGE" -- vllm serve "$MODEL" --port 8000 --dtype auto
+    -e COMPILE_ROLE=vllm -e IMAGE="$VLLM_IMAGE" -e GPU_FLAVOR="$VLLM_FLAVOR" -e MODEL_ARCH="$MODEL_ARCH"
+    -e CACHE_REPO="$CACHE_REPO" -e COMPILE_CACHE_BASE=/tmp/sb_cache
+    -v "$HERE:/jobs:ro" "$VLLM_IMAGE" -- bash /jobs/vllm_serve_job.sh "$MODEL" --port 8000 --dtype auto
     --weight-transfer-config '{"backend":"nccl"}' --moe-backend triton --return-tokens-as-token-ids
     --logprobs-mode processed_logprobs --enable-prefix-caching
     --enable-auto-tool-choice --tool-call-parser "$VLLM_TOOL_PARSER" "${REASONING[@]}" "${SERVE_EXTRA[@]}"
@@ -141,6 +150,8 @@ TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVO
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -e HALO_TORCH_GATED_BACKWARD="${HALO_TORCH_GATED_BACKWARD:-0}" -e HALO_WEIGHT_SYNC_PARITY_PROBE="${PARITY_PROBE:-warn}"
   -e EXPECT_SNAPSHOT_SHA="$SNAP_SHA"
+  -e COMPILE_ROLE=trainer -e IMAGE="$TRAINER_IMAGE" -e GPU_FLAVOR="$TRAINER_FLAVOR" -e MODEL_ARCH="$MODEL_ARCH"
+  -e CACHE_REPO="$CACHE_REPO" -e COMPILE_CACHE_BASE=/workspace/cache
   -v "$HERE:/jobs:ro" "$TRAINER_IMAGE" --
   bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "${EXTRA[@]}" "$@")
 

@@ -3,7 +3,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../../.." && pwd)"
 set -a; . "$REPO_ROOT/.env"; set +a
 IMAGE_OVERRIDE="${IMAGE:-}"   # explicit IMAGE=... wins over the per-flavor pick (flavor_image)
-export IMAGE="${IMAGE:-public.ecr.aws/whitecircle/halo:hopper-1.3.0}"
+# Every HF Jobs image is a digest-pinned ref from images.lock (images.py). IMAGE's default is the locked h200 trainer.
+export IMAGE="${IMAGE:-$(python3 "$HERE/images.py" resolve trainer h200)}"
 # The token's own account (whoami) is rahulsingh22; rahul2-byte is not writable with it. Override with SB_NS.
 export SB_NS="${SB_NS:-rahulsingh22}"
 export CODE_REPO="${CODE_REPO:-$SB_NS/sensorbench-code}"
@@ -16,10 +17,12 @@ flavor_rate() { case "$1" in h200) echo 5;; h200x2) echo 10;; h200x4) echo 20;; 
   cpu-basic) echo 0.01;; *) echo "unknown flavor '$1': set the *_RATE variable" >&2; return 1;; esac; }
 # GPUs per job: the x<N> suffix of a multi-GPU flavor (h200x4 -> 4), else 1 (rtx-pro-6000, h200). Halo's torchrun runs N data-parallel ranks.
 flavor_gpus() { case "$1" in *x[0-9]) echo "${1##*x}";; *) echo 1;; esac; }
-# Halo trainer image per flavor. Others (a100/l40s/a10g) are untested: pass IMAGE=... explicitly.
-flavor_image() { case "$1" in h200|h200x*) echo public.ecr.aws/whitecircle/halo:hopper-1.3.0;;
-  rtx-pro-6000) echo public.ecr.aws/whitecircle/halo:blackwell-1.3.0;;
-  *) echo "no trainer image known for flavor '$1': set IMAGE=..." >&2; return 1;; esac; }
+# Halo trainer image per flavor, from images.lock (a flavor the lock does not list is refused there).
+flavor_image() { python3 "$HERE/images.py" resolve trainer "$1" || { echo "no locked trainer image for flavor '$1' (images.lock)" >&2; return 1; }; }
+# check_image <ref>: exit unless the ref is digest-pinned and listed in images.lock. Every launcher calls it before hf jobs run.
+check_image() {
+  python3 "$HERE/images.py" check "${1:-}" >/dev/null 2>&1 || { echo "REFUSED image '${1:-}': not a digest-pinned ref in images.lock" >&2; exit 1; }
+}
 # Attention for the trainer: FA4 (auto) does not run on rtx-pro-6000, so force sdpa there. ATTN=<x> overrides, ATTN=auto keeps the yaml/auto pick.
 flavor_attn() { local a="${ATTN:-}"; if [ -z "$a" ]; then case "$1" in rtx-pro-6000) a=sdpa;; *) a=auto;; esac; fi; [ "$a" = auto ] || echo "$a"; }
 

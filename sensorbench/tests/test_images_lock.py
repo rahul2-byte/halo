@@ -87,3 +87,28 @@ def test_cli_refuses_with_exit_1():
     assert ok.returncode == 0 and ok.stdout.strip() == HOPPER
     bad = subprocess.run([sys.executable, script, "resolve", "trainer", "a100-large"], capture_output=True, text=True)
     assert bad.returncode == 1 and "refused" in bad.stderr
+
+
+def _code_lines(path):
+    return [line for line in path.read_text().splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
+def test_every_script_that_runs_a_job_gets_its_image_from_the_lock():
+    # A launcher either checks the image it passes (check_image) or takes it from images.py through flavor_image.
+    offenders = []
+    for path in sorted(HF_JOBS.glob("*.sh")):
+        body = "\n".join(_code_lines(path))
+        if "hf jobs run" in body and not any(k in body for k in ("check_image", "flavor_image", "images.py")):
+            offenders.append(path.name)
+    assert not offenders, f"these run HF jobs without the image lock: {offenders}"
+
+
+def test_no_tag_only_image_ref_in_any_launch_script():
+    import re
+    tag = re.compile(r"public\.ecr\.aws/whitecircle/halo:[^\s\"']+")
+    hits = []
+    for path in sorted(HF_JOBS.glob("*.sh")):
+        for line in _code_lines(path):
+            if tag.search(line) and "images.lock" not in line:
+                hits.append(f"{path.name}: {line.strip()[:120]}")
+    assert not hits, "tag-only image refs (use images.py resolve or check_image):\n" + "\n".join(hits)

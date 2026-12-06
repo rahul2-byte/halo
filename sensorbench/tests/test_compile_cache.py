@@ -155,3 +155,15 @@ def test_bad_role_or_arch_is_refused_safely(env):
     r = _run(dict(e, MODEL_ARCH="../x"), "restore")
     assert r.returncode == 0 and "bad key part" in r.stderr
     assert not any(c.startswith("download") for c in _calls(tmp_path))
+
+
+def test_vllm_role_restores_flashinfer_and_creates_the_store_repo_on_save(env):
+    e, base, store, tmp_path = env
+    vllm = dict(e, COMPILE_ROLE="vllm")
+    assert "FLASHINFER_WORKSPACE_BASE=" + str(base / "flashinfer") in _run(vllm, "env").stdout
+    (base / "flashinfer" / ".cache").mkdir(parents=True)
+    (base / "flashinfer" / ".cache" / "jit.bin").write_bytes(b"jit")
+    assert _run(vllm, "save").returncode == 0
+    calls = _calls(tmp_path)
+    assert any(c.startswith("repos create owner/sb-compile-cache") and "--private" in c for c in calls), calls
+    assert any(c.startswith("upload owner/sb-compile-cache") for c in calls), calls

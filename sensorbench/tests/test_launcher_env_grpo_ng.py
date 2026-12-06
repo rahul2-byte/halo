@@ -416,3 +416,52 @@ def test_a_jobs_file_edited_after_the_preflight_refuses_the_launch(env_dir):
     assert r.returncode == 1, r.stdout + r.stderr
     assert "/jobs files changed since the preflight" in r.stderr
     assert calls(env_dir) == []
+
+
+def _vllm_line(stdout):
+    lines = stdout.splitlines()
+    i = next(n for n, line in enumerate(lines) if line.startswith("# 2. vLLM:") or line.startswith("# 1. vLLM:"))
+    return lines[i + 1]
+
+
+def test_a_tag_vllm_image_override_is_refused_before_any_job(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1",
+                     VLLM_IMAGE="public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "REFUSED image" in r.stderr and "images.lock" in r.stderr
+    assert calls(env_dir) == []
+
+
+def test_a_tag_trainer_image_override_is_refused_before_any_job(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", IMAGE="public.ecr.aws/whitecircle/halo:blackwell-1.3.0")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "REFUSED image" in r.stderr
+    assert calls(env_dir) == []
+
+
+def test_vllm_job_runs_the_locked_image_and_keeps_every_serve_flag(env_dir):
+    import shlex
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    assert r.returncode == 0, r.stderr
+    line = _vllm_line(r.stdout)
+    tokens = shlex.split(line)
+    assert any(t.endswith("@sha256:d52223b873a9e58f281591b1fb1f149d8fd5a75da2ed44ddb6cf18c729f930db") for t in tokens)
+    wrapper = next(n for n, t in enumerate(tokens) if t.endswith("/vllm_serve_job.sh"))
+    after = tokens[wrapper + 2:]   # the wrapper, then the model; every flag after them is the serve command's
+    assert after == ["--port", "8000", "--dtype", "auto",
+                     "--weight-transfer-config", '{"backend":"nccl"}', "--moe-backend", "triton",
+                     "--return-tokens-as-token-ids", "--logprobs-mode", "processed_logprobs",
+                     "--enable-prefix-caching", "--enable-auto-tool-choice",
+                     "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
+                     "--language-model-only", "--max-model-len", "32768", "--gpu-memory-utilization", "0.85"], after
+    assert "TRITON_CACHE_DIR" not in line, "the vLLM job never sets a Triton cache dir"
+    for needle in ("COMPILE_ROLE=vllm", "GPU_FLAVOR=rtx-pro-6000", "MODEL_ARCH=qwen3_5_4b", "CACHE_REPO=rahulsingh22/sb-compile-cache"):
+        assert needle in line, needle
+
+
+def test_trainer_job_carries_its_compile_cache_key_parts(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    trainer = next(l for l in r.stdout.splitlines() if "--name" in l and "trainer" in l)
+    assert "halo@sha256:828187917641e74394a435d907de31fb69a8d3d579dc8cf974fc009e16f4040c" in trainer
+    for needle in ("COMPILE_ROLE=trainer", "GPU_FLAVOR=rtx-pro-6000", "MODEL_ARCH=qwen3_5_4b", "COMPILE_CACHE_BASE=/workspace/cache"):
+        assert needle in trainer, needle

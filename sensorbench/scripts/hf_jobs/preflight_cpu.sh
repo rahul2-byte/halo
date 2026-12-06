@@ -16,6 +16,7 @@ RATE="$(flavor_rate "$FLAVOR")"
 CAP_USD="${PREFLIGHT_CAP_USD:-0.20}"
 # The GPU run's image (its default flavor is rtx-pro-6000), so the preflight checks the code under the image the run uses.
 IMAGE_PF="${IMAGE_OVERRIDE:-$(flavor_image rtx-pro-6000)}"
+check_image "$IMAGE_PF"
 COST=$(python3 -c "print(round($PREFLIGHT_MIN/60*$RATE,4))")
 python3 -c "import sys; sys.exit(0 if $COST <= $CAP_USD else 1)" || { echo "REFUSED: worst case \$$COST is above the preflight cap \$$CAP_USD. Nothing launched." >&2; exit 1; }
 spend_guard_check "$COST"

@@ -31,6 +31,8 @@ JOB_MOUNT_FILES = (
     "snapshot_hash.py",
     "env_grpo_ng_trainer.sh",
     "preflight_cpu_inner.sh",
+    "compile_cache.sh",
+    "vllm_serve_job.sh",
 )
 
 

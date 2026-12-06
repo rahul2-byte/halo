@@ -40,7 +40,21 @@ until curl -sf "http://${VLLM_HOST}:8000/health" >/dev/null; do
 done
 echo "vLLM up after $((SECONDS - start))s"
 
+# Compile caches (compile_cache.sh). Restore before the first compile; a miss or a failure only means a cold start.
+# Triton and Inductor caches are the trainer's (no vLLM cache dirs here). The save waits until step 2 has started,
+# i.e. step 1 has compiled everything, and runs in the background: it never blocks or fails the training.
+COMPILE_ROLE=trainer
+eval "$(bash /jobs/compile_cache.sh env)"
+bash /jobs/compile_cache.sh restore || echo "compile cache: restore failed, cold start" >&2
+(
+  for _ in $(seq 1 540); do
+    grep -q 'PHASE step=2 ' /workspace/train.log 2>/dev/null && break
+    sleep 10
+  done
+  COMPILE_ROLE=trainer bash /jobs/compile_cache.sh save
+) >/workspace/cache_save.log 2>&1 &
+
 # Collective watchdog: the rollout straggler bound (episode_timeout 420 s) must stay under 80% of it (grpo_environmental.py).
 DIST_NCCL_TIMEOUT_MINUTES=60 \
   torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py "$CFG" \
-    --rollout_server_url="$SERVER_URL" --rollout_group_port=51216 "$@"
+    --rollout_server_url="$SERVER_URL" --rollout_group_port=51216 "$@" 2>&1 | tee /workspace/train.log

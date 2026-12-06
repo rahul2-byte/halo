@@ -5,6 +5,7 @@
 # Uploads the traces to the private dataset repo (sft/) first so the job reads exactly what sft_job.sh will train on.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
+check_image "$IMAGE"   # IMAGE must be digest-pinned and listed in images.lock
 CFG="${1:-examples/sft/sensorbench/qwen3-4b-sensorbench-sft.yaml}"; shift || true
 DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
 TRACES_LOCAL="${TRACES_LOCAL:-$REPO_ROOT/data/sensorbench/sft_traces.jsonl}"

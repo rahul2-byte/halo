@@ -18,11 +18,12 @@ HF="${HF_BIN:-hf}"
 TMO="${CACHE_TIMEOUT_S:-300}"
 ROLE="${COMPILE_ROLE:-trainer}"
 
-# Dirs per role, relative to BASE. Trainer: Triton + Inductor. vLLM: Inductor + vLLM root (no Triton dir).
+# Dirs per role, relative to BASE. Trainer: Triton + Inductor. vLLM: Inductor + vLLM root + FlashInfer (no Triton dir:
+# vLLM's own AOT cache is the vLLM role's; a Triton dir beside it broke the AOT cubin restore).
 role_dirs() {
   case "$ROLE" in
     trainer) echo "triton inductor" ;;
-    vllm) echo "inductor vllm" ;;
+    vllm) echo "inductor vllm flashinfer" ;;
     *) return 1 ;;
   esac
 }
@@ -44,6 +45,7 @@ cmd_env() {
     echo "export TRITON_CACHE_DIR=$BASE/triton"
   else
     echo "export VLLM_CACHE_ROOT=$BASE/vllm"
+    echo "export FLASHINFER_WORKSPACE_BASE=$BASE/flashinfer"
   fi
   mkdir -p "$BASE" 2>/dev/null || true
 }
@@ -86,6 +88,8 @@ cmd_save() {
   if ! tar -czf "$tmp/$key.tar.gz" -C "$BASE" "${present[@]}" 2>/dev/null; then
     warn "tar failed for $key"; rm -rf "$tmp"; return 0
   fi
+  # The private store repo is created on first save; a repo that exists already is not an error.
+  timeout "$TMO" "$HF" repos create "$CACHE_REPO" --repo-type dataset --private --exist-ok >/dev/null 2>&1 || true
   if timeout "$TMO" "$HF" upload "$CACHE_REPO" "$tmp/$key.tar.gz" "$remote" --repo-type dataset --private >/dev/null 2>&1; then
     echo "compile cache: saved $key (${size_mb} MB)"
   else

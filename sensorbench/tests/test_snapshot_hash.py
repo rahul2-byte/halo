@@ -13,7 +13,7 @@ sys.path.insert(0, str(HF_JOBS))
 import snapshot_hash as snap  # noqa: E402
 
 JOB_SCRIPTS = ["env_grpo_ng.sh", "env_grpo_ng_trainer.sh", "pre_gpu.sh", "preflight_cpu.sh", "preflight_cpu_inner.sh",
-               "job_bootstrap.sh"]
+               "job_bootstrap.sh", "vllm_serve_job.sh", "compile_cache.sh"]
 
 
 def _tree(root: pathlib.Path) -> pathlib.Path:

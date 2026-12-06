@@ -14,6 +14,7 @@ set -euo pipefail
 CFG="${1:-examples/sft/sensorbench/qwen3.5-4b-sensorbench-sft.yaml}"; shift || true
 FLAVOR="${FLAVOR:-rtx-pro-6000}"; RATE="${RATE_USD_H:-$(flavor_rate "$FLAVOR")}"; NGPU="$(flavor_gpus "$FLAVOR")"
 SFT_IMAGE="${IMAGE_OVERRIDE:-$(flavor_image "$FLAVOR")}"
+check_image "$SFT_IMAGE"
 EXTRA=(); ATTN_VAL="$(flavor_attn "$FLAVOR")"
 [ -z "$ATTN_VAL" ] || EXTRA+=(--attn_implementation="$ATTN_VAL")
 [ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")

@@ -11,9 +11,10 @@ set -euo pipefail
 . "$(dirname "$0")/common.sh"
 [ -n "${HF_TOKEN:-}" ] || { echo "HF_TOKEN missing (expected in halo-private/.env)" >&2; exit 1; }
 MODEL="${1:?model id}"; shift
-VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
 FLAVOR="${FLAVOR:-rtx-pro-6000}"; TIMEOUT="${TIMEOUT:-45m}"
 case "$FLAVOR" in rtx-pro-6000|l40sx1) ;; *) echo "eval_job.sh: FLAVOR must be rtx-pro-6000 or l40sx1" >&2; exit 1;; esac
+# The vLLM image comes from images.lock for this flavor (a flavor the lock does not list is refused by images.py).
+VLLM_IMAGE="${VLLM_IMAGE:-$(python3 "$HERE/images.py" resolve vllm "$FLAVOR")}"; check_image "$VLLM_IMAGE"
 echo "MAX COST: ${TIMEOUT} x \$$(flavor_rate "$FLAVOR")/h (${FLAVOR})"
 spend_guard_check "$(python3 -c "print(round(${TIMEOUT%m}/60*$(flavor_rate "$FLAVOR"),2))")"
 JOB_ENV=(-e CODE_REPO="$CODE_REPO"); NAME=sb-eval
