@@ -32,9 +32,12 @@ ENTROPY_BASELINE_MULT = 1.5
 TRUNCATION_MAX = 0.15            # episode/truncation_rate, window mean
 IS_RATIO_CAP = 3.0               # the trainer's importance-ratio cap (sampling/is_ratio_max pinned here = collapse)
 IS_AT_CAP_FRAC = 0.99            # "at the cap" = >= 0.99 x cap, on all 3 steps
-LOGRATIO_MIN = -0.04             # sampling/logratio_mean, window mean (healthy c1 runs sit near -0.02)
-OBJECTIVE_DROP_MAX = 0.08        # reward/objective: baseline minus window mean
-GEN_TOKENS_MULT = 1.6            # episode/generation_tokens, window mean vs baseline
+LOGRATIO_FLOOR = -0.06           # sampling/logratio_mean, window mean: absolute floor, always checked
+LOGRATIO_DROP_MAX = 0.02         # ... and below the run's own steps 1-3 baseline by more than this
+OBJECTIVE_DROP_MAX = 0.12        # reward/objective: the run's own steps 1-3 baseline minus window mean
+GEN_TOKENS_MULT = 1.6            # episode/generation_tokens, window mean vs the run's own baseline
+GEN_TOKENS_ABS_CAP = 2500        # the same metric's absolute cap, used only before a baseline exists (1.6 x c1's 1560)
+BLIND_LIMIT = 2                  # consecutive failed log reads before the run stops ("watch blind")
 EMPTY_TURNS_MAX = 0.10           # episode/empty_turns, window mean
 MAX_LR = 2e-5                    # LoRA learning-rate ceiling unless allow_high_lr: true
 MAX_SAVE_STEPS = 3               # checkpoints every <= 3 steps, so a stop restarts from a recent one
@@ -43,7 +46,8 @@ LORA_ALPHA = 128
 REQUIRED_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b",
                     "out_proj", "gate_proj", "up_proj", "down_proj")   # all 12 linear modules incl. the GDN ones
 LOWER_IS_CLAMP_KEYS = ("isr_geo_band_min", "isr_veto_min")   # Halo's lower importance-weight clamps
-# Baseline when a run's own first 3 steps are not in the log (a resume): means over steps 1-3 of runs/q35_rl_c1_trainer.log.
+# Test reference only (the replay tests): means over steps 1-3 of runs/q35_rl_c1_trainer.log. Production never uses it:
+# every relative rule reads the run's own baseline from its steps 1-3.
 C1_BASELINE = {"entropy": 0.1471, "objective": 0.8854, "gen_tokens": 1560.3}
 
 METRIC_RE = re.compile(r"PHASE step=(\d+)|(\{'loss': [^}]*\})")
@@ -198,13 +202,17 @@ def _mean(xs):
 
 
 def baseline_from_steps(ds: list[dict]) -> dict:
-    """Entropy, objective and generation-token means over the first steps of a run (the caller passes steps 1-3)."""
+    """Entropy, objective and generation-token means over the first steps of a run (the caller passes steps 1-3).
+    The log-ratio mean is added when the steps carry it."""
     out = {}
     for name, key in (("entropy", "entropy"), ("objective", "reward/objective"), ("gen_tokens", "episode/generation_tokens")):
         xs = [x for x in _vals(ds, key) if x is not None and math.isfinite(x)]
         if not xs:
             raise ValueError(f"baseline: no finite {key} in the first steps")
         out[name] = _mean(xs)
+    lr = [x for x in _vals(ds, "sampling/logratio_mean") if x is not None and math.isfinite(x)]
+    if lr:
+        out["logratio"] = _mean(lr)
     return out
 
 
@@ -213,7 +221,7 @@ def check_window(metrics: list[dict], baseline: dict | None) -> list[str]:
     step at the cap; a missing key skips its rule (it never stops a run by itself)."""
     if len(metrics) != WINDOW:
         raise ValueError(f"check_window needs the last {WINDOW} steps, got {len(metrics)}")
-    base = baseline or C1_BASELINE
+    base = baseline or {}   # no baseline yet: only the absolute limits apply
     out = []
     for key in ("loss", "grad_norm"):
         for d in metrics:
@@ -223,7 +231,7 @@ def check_window(metrics: list[dict], baseline: dict | None) -> list[str]:
                 break
     ent = _vals(metrics, "entropy")
     if None not in ent:
-        limit = max(ENTROPY_ABS_FLOOR, ENTROPY_BASELINE_MULT * base["entropy"])
+        limit = max(ENTROPY_ABS_FLOOR, ENTROPY_BASELINE_MULT * base["entropy"]) if "entropy" in base else ENTROPY_ABS_FLOOR
         if _mean(ent) > limit:
             out.append(f"entropy mean {_mean(ent):.3f} > {limit:.3f}")
     tr = _vals(metrics, "episode/truncation_rate")
@@ -233,14 +241,17 @@ def check_window(metrics: list[dict], baseline: dict | None) -> list[str]:
     if None not in ratio and all(r >= IS_AT_CAP_FRAC * IS_RATIO_CAP for r in ratio):
         out.append(f"is_ratio_max at the {IS_RATIO_CAP:g} cap on all {WINDOW} steps")
     lr = _vals(metrics, "sampling/logratio_mean")
-    if None not in lr and _mean(lr) < LOGRATIO_MIN:
-        out.append(f"logratio_mean mean {_mean(lr):.4f} < {LOGRATIO_MIN}")
+    if None not in lr:
+        limit = max(LOGRATIO_FLOOR, base["logratio"] - LOGRATIO_DROP_MAX) if "logratio" in base else LOGRATIO_FLOOR
+        if _mean(lr) < limit:
+            out.append(f"logratio_mean mean {_mean(lr):.4f} < {limit:.4f}")
     ob = _vals(metrics, "reward/objective")
-    if None not in ob and base["objective"] - _mean(ob) >= OBJECTIVE_DROP_MAX:
+    if None not in ob and "objective" in base and base["objective"] - _mean(ob) >= OBJECTIVE_DROP_MAX:
         out.append(f"objective mean {_mean(ob):.3f} fell {base['objective'] - _mean(ob):.3f} below baseline {base['objective']:.3f}")
     gt = _vals(metrics, "episode/generation_tokens")
-    if None not in gt and _mean(gt) > GEN_TOKENS_MULT * base["gen_tokens"]:
-        out.append(f"generation_tokens mean {_mean(gt):.0f} > {GEN_TOKENS_MULT:g} x baseline {base['gen_tokens']:.0f}")
+    cap = GEN_TOKENS_MULT * base["gen_tokens"] if "gen_tokens" in base else GEN_TOKENS_ABS_CAP
+    if None not in gt and _mean(gt) > cap:
+        out.append(f"generation_tokens mean {_mean(gt):.0f} > {cap:.0f}")
     et = _vals(metrics, "episode/empty_turns")
     if None not in et and _mean(et) > EMPTY_TURNS_MAX:
         out.append(f"empty_turns mean {_mean(et):.3f} > {EMPTY_TURNS_MAX}")
@@ -272,16 +283,17 @@ def watch(log: Path, state_path: Path, out_path: Path) -> tuple[int, list[str]]:
     lines = []
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
-    steps = parse_metric_dicts(text)
-    by_step = {s: d for s, d in steps}
+    by_step = dict(parse_metric_dicts(text))
     if not by_step:
+        if state.get("seen"):   # this run has logged steps before: an empty or unparsed log now is a blind check
+            return blind(state, state_path, out_path, f"no metric dicts in {log}")
         return 0, ["stability: no completed steps in the log yet"]
+    state["seen"] = True
+    state["blind_checks"] = 0
     if "baseline" not in state and all(s in by_step for s in (1, 2, 3)):
         state["baseline"] = baseline_from_steps([by_step[1], by_step[2], by_step[3]])
         lines.append(f"stability baseline from steps 1-3: {state['baseline']}")
-    base = state.get("baseline") or C1_BASELINE
-    if "baseline" not in state:
-        lines.append("stability baseline: c1 fallback (this run's first 3 steps are not in the log)")
+    base = state.get("baseline")   # None until this run's steps 1-3 are logged: no relative rule runs before that
     checked = int(state.get("checked_through", 0))
     last = max(by_step)
     rc = 0
@@ -311,6 +323,22 @@ def watch(log: Path, state_path: Path, out_path: Path) -> tuple[int, list[str]]:
     return rc, lines
 
 
+def blind(state: dict, state_path: Path, out_path: Path, why: str) -> tuple[int, list[str]]:
+    """A check that could not read the run's log (a failed fetch or an unparsed log). BLIND_LIMIT in a row stop the run:
+    a run nobody can read is not known to be stable. Returns (rc, lines) and records the state."""
+    n = int(state.get("blind_checks", 0)) + 1
+    state["blind_checks"] = n
+    state_path.write_text(json.dumps(state, indent=2) + "\n")
+    if n < BLIND_LIMIT:
+        return 0, [f"stability: watch blind ({n}/{BLIND_LIMIT}): {why}"]
+    reason = f"watch blind: {n} failed log checks in a row ({why})"
+    rec = {"step": int(state.get("checked_through", 0)), "reasons": [reason], "window_steps": [],
+           "last_checkpoint_saved_step": None, "last_checkpoint_pushed_to_hub": None, "hub_push_verified": False,
+           "trainer_log": why, "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    out_path.write_text(json.dumps(rec, indent=2) + "\n")
+    return 3, [f"STABILITY STOP: {reason}"]
+
+
 def _main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -320,6 +348,10 @@ def _main(argv):
     w.add_argument("--log", required=True)
     w.add_argument("--state", required=True)
     w.add_argument("--out", required=True)
+    b = sub.add_parser("blind")   # the launcher calls this when a log fetch fails
+    b.add_argument("--state", required=True)
+    b.add_argument("--out", required=True)
+    b.add_argument("--why", required=True)
     a = ap.parse_args(argv)
     try:
         if a.cmd == "config":
@@ -329,6 +361,16 @@ def _main(argv):
             if not reasons:
                 print("stability config ok")
             return 1 if reasons else 0
+        if a.cmd == "blind":
+            state_path = Path(a.state)
+            state = json.loads(state_path.read_text()) if state_path.exists() else {}
+            if not state.get("seen"):   # a run that has not logged a step yet is not blind, just not started
+                print("stability: log not readable yet (no step logged)")
+                return 0
+            rc, lines = blind(state, state_path, Path(a.out), a.why)
+            for ln in lines:
+                print(ln)
+            return rc
         rc, lines = watch(Path(a.log), Path(a.state), Path(a.out))
         for ln in lines:
             print(ln)

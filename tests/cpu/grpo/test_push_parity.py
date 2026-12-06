@@ -46,7 +46,8 @@ def _trainer(*, cp: bool = False):
         return torch.full((1, logits_to_keep), -2.0), None, None
 
     return SimpleNamespace(
-        first_push_verified=False,
+        last_parity_probe_step=None,
+        state=SimpleNamespace(global_step=0),
         temperature=1.0,
         _rollout_weight_precision="bf16",
         parallelism_config=SimpleNamespace(is_cp_mode=cp),
@@ -63,7 +64,7 @@ def test_an_engine_at_the_trainers_log_probs_passes_once():
     verify_first_push_parity(trainer, engine)
     assert len(engine.scored) == 1
     assert len(engine.scored[0][1]) == _ROW - 1
-    assert trainer.first_push_verified
+    assert trainer.last_parity_probe_step == 0
 
 
 @pytest.mark.parametrize("offset", [3.0, float("nan")])
@@ -202,7 +203,8 @@ class _RealScorerHarness(EmbeddingBackboneHarness):
             self.model.lm_head.weight.mul_(20.0)
         self.temperature = temperature
         self._use_chunked_grpo_logprobs = True
-        self.first_push_verified = False
+        self.last_parity_probe_step = None
+        self.state = SimpleNamespace(global_step=0)
         self._rollout_weight_precision = "bf16"
         self.parallelism_config = SimpleNamespace(is_cp_mode=False)
         self.processing_class = lambda _text: {"input_ids": [i % vocab for i in range(64)]}
@@ -247,7 +249,7 @@ def test_non_unit_sampling_temperature_passes_parity_and_restores_temperature(te
     verify_first_push_parity(trainer, engine)
 
     assert len(engine.scored) == 1
-    assert trainer.first_push_verified
+    assert trainer.last_parity_probe_step == 0
     assert trainer.temperature == temperature
 
 

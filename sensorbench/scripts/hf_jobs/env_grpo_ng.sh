@@ -337,6 +337,13 @@ while :; do
     printf '%s\n' "$stab_out" | grep -v '^stability ok' || true
     if [ "$stab_rc" = 3 ]; then STOP="stability check failed at a checkpoint (STABILITY STOP above; see $RUNS/${TAG}.stability.json)"; RC=5; break; fi
     if [ "$stab_rc" != 0 ]; then STOP="stability watch failed (rc $stab_rc)"; RC=5; break; fi
+  else
+    # A failed log fetch is a blind check: two in a row stop the run (stability_rules.py blind, "watch blind").
+    stab_rc=0
+    stab_out="$(python3 "$HERE/../stability_rules.py" blind --state "$RUNS/${TAG}.stability_state.json" --out "$RUNS/${TAG}.stability.json" --why "log fetch failed" 2>&1)" || stab_rc=$?
+    printf '%s\n' "$stab_out"
+    if [ "$stab_rc" = 3 ]; then STOP="watch blind (STABILITY STOP above; see $RUNS/${TAG}.stability.json)"; RC=5; break; fi
+    if [ "$stab_rc" != 0 ]; then STOP="stability blind check failed (rc $stab_rc)"; RC=5; break; fi
   fi
   if job_terminal "$ts"; then [ "$ts" = COMPLETED ] || { STOP="trainer ended $ts"; RC=1; }; break; fi
   if job_terminal "$vs"; then STOP="vLLM ended $vs first"; RC=1; break; fi

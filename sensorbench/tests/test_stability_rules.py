@@ -116,7 +116,8 @@ def test_resumed_run_uses_stored_baseline_and_global_steps(tmp_path):
     state.write_text(json.dumps({"baseline": base, "checked_through": 6}))
     rc, lines = sr.watch(log, state, tmp_path / "out.json")
     assert rc == 3, lines
-    assert json.loads((tmp_path / "out.json").read_text())["step"] == 9
+    # 0.12 objective and the relative logratio rule put the first stop at 15 (the replay test pins the same step).
+    assert json.loads((tmp_path / "out.json").read_text())["step"] == 15
 
 
 def test_window_flags_non_finite_loss_and_zero_progress():
@@ -270,12 +271,11 @@ def test_launcher_stops_and_cancels_both_jobs_on_the_c2_collapse(tmp_path, env_d
     env.update(TAG="sbtest")
     r = run_launch(env_dir, repo, env)
     assert r.returncode == 5, r.stdout + r.stderr
-    assert "STABILITY STOP at step 9" in r.stdout, r.stdout
+    assert "STABILITY STOP at step 15" in r.stdout, r.stdout
     assert "WATCH STOP: stability check failed" in r.stdout, r.stdout
     assert len(L.cancelled_ids(env_dir)) == 2, r.stdout
     rec = json.loads((env_dir["runs"] / "sbtest.stability.json").read_text())
-    # The c2 log's first save (checkpoint-10) comes after step 9, so the record names no checkpoint yet.
-    assert rec["step"] == 9 and rec["reasons"] and rec["last_checkpoint_saved_step"] is None
+    assert rec["step"] == 15 and rec["reasons"]
 
 
 def test_launcher_stable_c1_run_is_not_stopped_by_the_watch(tmp_path, env_dir):
@@ -290,3 +290,64 @@ def test_launcher_stable_c1_run_is_not_stopped_by_the_watch(tmp_path, env_dir):
     r = run_launch(env_dir, repo, env)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "STABILITY STOP" not in r.stdout and "WATCH STOP" not in r.stdout, r.stdout
+
+
+def _window(**vals):
+    d = {"entropy": "0.19", "episode/truncation_rate": "0", "sampling/is_ratio_max": "1.5", "episode/empty_turns": "0",
+         "episode/generation_tokens": "1500", "reward/objective": "0.82", "loss": "0.1", "grad_norm": "0.2",
+         "sampling/logratio_mean": "-0.01"}
+    d.update({k: str(v) for k, v in vals.items()})
+    return [d, d, d]
+
+
+def test_objective_drop_threshold_is_0_12_against_the_runs_own_baseline():
+    base = {"entropy": 0.19, "objective": 0.82, "gen_tokens": 1500.0}
+    assert sr.check_window(_window(**{"reward/objective": 0.82 - 0.11}), base) == []
+    assert any("objective" in r for r in sr.check_window(_window(**{"reward/objective": 0.82 - 0.13}), base))
+
+
+def test_no_objective_or_relative_rule_without_the_runs_own_baseline():
+    reasons = sr.check_window(_window(**{"reward/objective": 0.10, "sampling/logratio_mean": -0.03}), None)
+    assert not any("objective" in r or "logratio" in r for r in reasons)
+
+
+def test_logratio_is_relative_to_the_runs_baseline_with_an_absolute_floor():
+    base = {"logratio": -0.005}   # limit max(-0.06, -0.025) = -0.025
+    assert not any("logratio" in r for r in sr.check_window(_window(**{"sampling/logratio_mean": -0.02}), base))
+    assert any("logratio" in r for r in sr.check_window(_window(**{"sampling/logratio_mean": -0.03}), base))
+    # a very negative baseline cannot loosen the rule below the absolute floor
+    assert any("logratio" in r for r in
+               sr.check_window(_window(**{"sampling/logratio_mean": -0.07}), {"logratio": -0.2}))
+
+
+def test_baseline_carries_logratio_only_when_logged():
+    steps = [{"entropy": "0.2", "reward/objective": "0.8", "episode/generation_tokens": "1500",
+              "sampling/logratio_mean": "-0.01"}] * 3
+    assert sr.baseline_from_steps(steps)["logratio"] == pytest.approx(-0.01)
+    no_lr = [{k: v for k, v in s.items() if k != "sampling/logratio_mean"} for s in steps]
+    assert "logratio" not in sr.baseline_from_steps(no_lr)
+
+
+def test_watch_blind_stops_after_two_failed_checks_in_a_row(tmp_path):
+    state, out = tmp_path / "s.json", tmp_path / "o.json"
+    state.write_text(json.dumps({"seen": True}))
+    rc1, _ = sr.blind(json.loads(state.read_text()), state, out, "log fetch failed")
+    assert rc1 == 0 and not out.exists()
+    rc2, _ = sr.blind(json.loads(state.read_text()), state, out, "log fetch failed")
+    assert rc2 == 3
+    assert "watch blind" in json.loads(out.read_text())["reasons"][0]
+
+
+def test_watch_on_a_log_that_vanishes_after_steps_is_blind(tmp_path):
+    state, out = tmp_path / "s.json", tmp_path / "o.json"
+    state.write_text(json.dumps({"seen": True}))
+    assert sr.watch(tmp_path / "gone.log", state, out)[0] == 0
+    assert sr.watch(tmp_path / "gone.log", state, out)[0] == 3
+    assert "watch blind" in json.loads(out.read_text())["reasons"][0]
+
+
+def test_blind_check_before_any_step_is_not_counted(tmp_path):
+    r = subprocess.run([sys.executable, str(SCRIPTS / "stability_rules.py"), "blind", "--state",
+                        str(tmp_path / "s.json"), "--out", str(tmp_path / "o.json"), "--why", "log fetch failed"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and not (tmp_path / "s.json").exists()

@@ -171,16 +171,22 @@ OBJECTIVE_COMPONENT = component_key("objective")
 """The reward component carrying the environment's objective (correctness, in [0, 1]) once priced."""
 
 
-def rollout_objectives(rollout_results: list[RolloutResult], device: torch.device) -> torch.Tensor:
-    """Each episode's objective component. An episode with no trajectory (an env error) has no grade and reads 0;
-    a settled trajectory missing the component raises, as it would mean the reward was not priced."""
-    values = []
+def rollout_objectives(rollout_results: list[RolloutResult], device: torch.device) -> tuple[torch.Tensor, int]:
+    """Each episode's objective component, and how many settled trajectories lack it. An episode with no trajectory
+    (an env error) has no grade and reads 0. A settled trajectory without the component (a cancelled straggler) also
+    reads 0 and is counted, so one odd episode does not stop the round."""
+    values, missing = [], 0
     for r in rollout_results:
         if r.trajectory is None:
             values.append(0.0)
+            continue
+        components = r.trajectory.info[REWARD_COMPONENTS_KEY]
+        if OBJECTIVE_COMPONENT in components:
+            values.append(components[OBJECTIVE_COMPONENT])
         else:
-            values.append(r.trajectory.info[REWARD_COMPONENTS_KEY][OBJECTIVE_COMPONENT])
-    return torch.tensor(values, device=device, dtype=torch.float32)
+            values.append(0.0)
+            missing += 1
+    return torch.tensor(values, device=device, dtype=torch.float32), missing
 
 
 def batch_reward_std(rewards: torch.Tensor) -> float:
@@ -617,7 +623,8 @@ class StepBatchMixin:
             if self.async_config.drop_degenerate_groups:
                 # Judged on the objective (correctness) only. The shaping terms (tool-turn cost, length) differ across
                 # an all-wrong group, so judging the total would keep it and train its members' lengths as noise.
-                objectives = rollout_objectives(rows.rollout_results, device)
+                objectives, missing = rollout_objectives(rows.rollout_results, device)
+                world.fraction("sampling/objective_missing_frac", missing, len(rows.rollout_results))
                 degenerate = degenerate_group_mask(objectives, num_generations, valid_mask=valid_mask)
                 drop_traj |= degenerate
                 world.fraction(DEGENERATE_GROUP_FRAC_KEY, degenerate.sum(), degenerate.numel())
