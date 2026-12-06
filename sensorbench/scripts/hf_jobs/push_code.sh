@@ -54,16 +54,20 @@ if [ -n "$DIRTY" ]; then
   sed 's/^/  /' <<<"$DIRTY" >&2
 fi
 
-# Guard: a halo/ file that differs from v1.3.0 in the shipped commit must be in HALO_OVERLAY, or the job silently runs the
-# image's v1.3.0 copy against our changed code (f49bb7ed). gated_delta_backward.py is the one halo/ entry shipped by SHIP itself.
-git rev-parse --verify -q "v1.3.0^{commit}" >/dev/null || { echo "REFUSED: tag v1.3.0 is missing; cannot check the Halo overlay" >&2; exit 1; }
+# Guard: a halo/ file that our branch changed in the shipped commit must be in HALO_OVERLAY, or the job silently runs the
+# image's v1.3.0 copy against our changed code (f49bb7ed). "Ours" = changed since the fork point with halo/competition;
+# upstream maintainers' halo/ commits merged into that branch are not compared. gated_delta_backward.py is the one halo/
+# entry shipped by SHIP itself.
+COMP_REF="halo/competition"
+git rev-parse --verify -q "$COMP_REF^{commit}" >/dev/null || { echo "REFUSED: branch ref $COMP_REF is missing; cannot find our fork point to check the Halo overlay. Create or fetch it; the check is not skipped." >&2; exit 1; }
+OVERLAY_BASE="$(git merge-base "$COMMIT" "$COMP_REF")" && [ -n "$OVERLAY_BASE" ] || { echo "REFUSED: no merge-base between commit ${COMMIT:0:12} and $COMP_REF; cannot check the Halo overlay" >&2; exit 1; }
 UNSHIPPED_HALO=""
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   case " ${HALO_OVERLAY[*]} halo/kernels/gated_delta_backward.py " in *" $f "*) ;; *) UNSHIPPED_HALO+="$f"$'\n' ;; esac
-done < <(git diff --name-only v1.3.0 "$COMMIT" -- halo/)
+done < <(git diff --name-only "$OVERLAY_BASE" "$COMMIT" -- halo/)
 if [ -n "$UNSHIPPED_HALO" ]; then
-  echo "REFUSED: these halo/ files differ from v1.3.0 in commit ${COMMIT:0:12} but are not in HALO_OVERLAY (push_code.sh), so the job would run the image's v1.3.0 copy. Add them to HALO_OVERLAY or revert them:" >&2
+  echo "REFUSED: these halo/ files changed since fork point ${OVERLAY_BASE:0:12} (on $COMP_REF) in commit ${COMMIT:0:12} but are not in HALO_OVERLAY (push_code.sh), so the job would run the image's v1.3.0 copy. Add them to HALO_OVERLAY or revert them:" >&2
   sed 's/^/  /' <<<"$UNSHIPPED_HALO" >&2
   exit 1
 fi
