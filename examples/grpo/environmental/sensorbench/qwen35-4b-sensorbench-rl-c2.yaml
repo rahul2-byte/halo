@@ -1,10 +1,11 @@
-# RL cycle 1 (TASKS.md 8.3): 60 steps x 8 prompts x 4 generations = 480 items, 1 epoch, from SFT wise075.
-# Data: rahulsingh22/sensorbench-q35-rl-c2 (private, DATA_REPO at launch): 170 items with n_correct<4 + 310 n_correct==4 stratified by template
-#   (seed 0), built from data/teacher_q35/pass4.jsonl. runs/rl_c1_pool.md has the counts. Pass DATA_REPO at launch.
-# Checkpoints: pushed every 10 steps to rahulsingh22/sensorbench-q35-rl-c1 (private).
+# RL cycle 2 (TASKS.md 9.1-9.2): 60 steps x 8 prompts x 4 generations = 480 items (465 rows, see runs/rl_c2_pool.md), 1 epoch,
+# from RL cycle 1 merged (rl-c1-merged), LoRA learning rate 5e-5 (10x cycle 1; LoRA Without Regret, Thinking Machines 2025).
+# Data: rahulsingh22/sensorbench-q35-rl-c2 (private): fresh items of the trained templates, rl-c1-merged pass@4 (runs/rl_c2_pool.md).
+#   Pass DATA_REPO at launch.
+# Checkpoints: pushed every 10 steps to rahulsingh22/sensorbench-q35-rl-c2 (private).
 # Launch: sensorbench/scripts/hf_jobs/env_grpo_ng.sh with CONFIG=<this file> (the launcher's default; its serve flags are the
 #   eval's Qwen3.5 set: qwen3_coder tool parser, qwen3 reasoning parser, --language-model-only).
-# Start point: the merged SFT model (a full model: vLLM serves one model, config_check asserts served == trainer model).
+# Start point: rl-c1-merged (a full model: vLLM serves one model, config_check asserts served == trainer model).
 #
 # Environment = t16libs, the eval setting: up to 10 tool-capable turns + one forced final answer, stateful sandbox with sci libs,
 # efficient_libs prompt, turn reminder. Thinking on; the previous turn's reasoning is carried (see carry_reasoning below).
@@ -123,7 +124,7 @@ gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
 
-output_dir: /workspace/out/sensorbench-q35-rl-c1
+output_dir: /workspace/out/sensorbench-q35-rl-c2
 eval_strategy: "no"
 save_strategy: steps
 save_steps: 10

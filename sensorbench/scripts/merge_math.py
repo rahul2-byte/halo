@@ -3,7 +3,7 @@
 Merge rule: W' = W + scale * B @ A, with scale = alpha / r. The sum is accumulated in float32 and the result is
 stored as bf16 (round-to-nearest-even), so the stored tensor is rounded once. Storage is the lossy step: a bf16
 element moves only when its delta exceeds half a unit in the last place, so a delta of relative norm 4e-4
-(RL cycle 1) keeps about half of its norm in the checkpoint. See runs/rl_c2/merge_precision.md.
+(RL cycle 1) keeps about half of its norm in the checkpoint. See runs/rl_c2_pool.md (merge precision).
 """
 import numpy as np
 
