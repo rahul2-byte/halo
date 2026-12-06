@@ -1,7 +1,7 @@
-# RL cycle 2b: resumes the c2 adapter at its step-10 checkpoint (the last healthy step) at LR 1e-5, with the stability
+# RL cycle 2b: restarts the c2 run from its step-10 checkpoint by the merge path (no Halo resume) at LR 1e-5, with the stability
 # fixes in runs/rl_stability_A.md: PPO clip against the sampler's logprobs (epsilon 0.2, clip-higher 0.28, dual clip 3),
 # the degenerate-group filter judged on the objective, an overlong penalty on truncated episodes, a batch-std floor.
-# Hub repo rahulsingh22/sensorbench-q35-rl-c2b; the launcher must fetch the c2 step-10 adapter into resume_from_checkpoint.
+# Hub repo rahulsingh22/sensorbench-q35-rl-c2b. Start model and max_steps come from sensorbench/scripts/restart.sh (the RESTART line).
 # RL cycle 2 (TASKS.md 9.1-9.2): 60 steps x 8 prompts x 4 generations = 480 items (465 rows, see runs/rl_c2_pool.md), 1 epoch,
 # from RL cycle 1 merged (rl-c1-merged), LoRA learning rate 5e-5 (10x cycle 1; LoRA Without Regret, Thinking Machines 2025).
 # Data: rahulsingh22/sensorbench-q35-rl-c2 (private): fresh items of the trained templates, rl-c1-merged pass@4 (runs/rl_c2_pool.md).
@@ -9,7 +9,7 @@
 # Checkpoints: pushed every 3 steps to rahulsingh22/sensorbench-q35-rl-c2b (private).
 # Launch: sensorbench/scripts/hf_jobs/env_grpo_ng.sh with CONFIG=<this file> (the launcher's default; its serve flags are the
 #   eval's Qwen3.5 set: qwen3_coder tool parser, qwen3 reasoning parser, --language-model-only).
-# Start point: rl-c1-merged (a full model: vLLM serves one model, config_check asserts served == trainer model).
+# Start point: the merged c2 step-10 model (a full model: vLLM serves one model, config_check asserts served == trainer model).
 #
 # Environment = t16libs, the eval setting: up to 10 tool-capable turns + one forced final answer, stateful sandbox with sci libs,
 # efficient_libs prompt, turn reminder. Thinking on; the previous turn's reasoning is carried (see carry_reasoning below).
@@ -24,7 +24,8 @@
 # Halo can run any of these from the yaml alone; `PYTHONPATH=. torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py <this file>`
 
 # START MODEL (single source: the launcher and config_check read this line). Confirmed by the main thread.
-model_name_or_path: rahulsingh22/sensorbench-q35-rl-c1-merged
+# RESTART: c2b = rahulsingh22/sensorbench-q35-rl-c2@2624fe171e step 10 merged into rahulsingh22/sensorbench-q35-rl-c1-merged (fp32, bf16 store); 393 rows left; max_steps 48; launch with DATA_REPO=rahulsingh22/sensorbench-q35-rl-c2-rem-r10
+model_name_or_path: rahulsingh22/sensorbench-q35-rl-c1-merged-r10
 
 # LoRA RL (Schulman et al. 2025 "LoRA Without Regret": LoRA matches full fine-tuning for RL at low rank). Same r/alpha as SFT.
 # The trainer folds the adapter into the weights on every sync (rollout_adapter_sync: false, weight_push.py merge_lora),
@@ -118,9 +119,8 @@ rollout_max_episode_tokens: 14336      # generated-token budget per episode; the
 rollout_thinking: true                 # Qwen3.5 hybrid thinking, as the eval
 
 num_generations: 4
-# 465 rows / 8 prompts = 58 batches per epoch. Resume starts at global step 10, so 57 stops before the epoch wraps
-# (steps 59+ would re-use rows) and at a multiple of save_steps (3).
-max_steps: 57
+# max_steps is set by restart_from_checkpoint.py: floor(rows left / 8), rounded down to a multiple of 3, so no row is re-used.
+max_steps: 48
 seed: 42
 epsilon: 0.2
 epsilon_high: 0.28                     # clip-higher (DAPO, Yu et al. 2025): the PPO clip's upper bound
@@ -151,8 +151,3 @@ log_completions: false                 # a rich table of every completion is ~14
 push_to_hub: true
 hub_model_id: rahulsingh22/sensorbench-q35-rl-c2b
 hub_private_repo: true
-# Resume the c2 adapter (LoRA r64/a128, all 12 modules, same as this config) from its step-10 hub commit (2026-12-06
-# 15:30 UTC). An adapter-only checkpoint has no optimizer state: a fresh AdamW starts at step 10 (accepted).
-# The launcher must download that commit into this path; Halo reads a local checkpoint directory only.
-resume_from_checkpoint: /workspace/resume/sensorbench-q35-rl-c2-step-10
-allow_optimizer_warm_restart: true
