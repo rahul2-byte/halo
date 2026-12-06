@@ -93,7 +93,12 @@ trap 'on_exit "$@"' EXIT
 trap 'exit 143' TERM INT HUP
 echo "sandbox-probe: uid=$(id -u) bwrap=$(command -v bwrap || echo none)"
 "$VLLM_PY" -c "import vllm; print('vllm', vllm.__version__, '(image python, untouched)')"
-"$EVAL_PY" -c "import os; from huggingface_hub import snapshot_download as d; d(repo_id=os.environ['CODE_REPO'], repo_type='dataset', local_dir='/work/sb')"
+if [ -n "${CODE_TAR:-}" ]; then
+  # One file instead of a snapshot: a snapshot does one HEAD per file, and parallel shards hit the Hub rate limit.
+  "$EVAL_PY" -c "import os, tarfile; from huggingface_hub import hf_hub_download as h; t = h(repo_id=os.environ['CODE_TAR_REPO'], repo_type='dataset', filename=os.environ['CODE_TAR']); os.makedirs('/work/sb', exist_ok=True); tarfile.open(t).extractall('/work/sb')"
+else
+  "$EVAL_PY" -c "import os; from huggingface_hub import snapshot_download as d; d(repo_id=os.environ['CODE_REPO'], repo_type='dataset', local_dir='/work/sb')"
+fi
 export PYTHON="$EVAL_PY" PYTHONPATH="/work/sb:${PYTHONPATH:-}"
 cd /work/sb
 : "${CONTAINER_START_EPOCH:?set by the Modal wrapper}" "${MODAL_TIMEOUT_S:?set by the Modal wrapper}"
@@ -126,7 +131,7 @@ def run_eval(model: str, eval_args: list[str], env: dict) -> dict:
                 "HF_HUB_DISABLE_XET": "1", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HUB_DOWNLOAD_TIMEOUT": "60",
                 "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
                 "VLLM_CACHE_ROOT": f"{VCACHE}/{GPU}/vllm", "TORCHINDUCTOR_CACHE_DIR": f"{VCACHE}/{GPU}/inductor",
-                "CONTAINER_START_EPOCH": repr(_CONTAINER_START), "MODAL_TIMEOUT_S": str(MODAL_TIMEOUT_S)}
+                "CONTAINER_START_EPOCH": repr(_CONTAINER_START)}
     print(f"[modal] container start; prefetching model + adapters into volume {CACHE}", flush=True)
     pf = subprocess.run(["/work/evalenv/bin/python", "-c", PREFETCH, model], env=full_env)
     hf_cache.commit()
@@ -155,9 +160,11 @@ def main():
     env = {"HF_TOKEN": os.environ["HF_TOKEN"], "CODE_REPO": os.environ.get("CODE_REPO", "rahulsingh22/sensorbench-code")}
     for k in ("LORA_ADAPTERS", "EVAL_VARIANTS", "SKIP_BASE", "RUN_MODELS", "ITEMS_TAR", "DATA_REPO", "EVAL_DEADLINE_S",
               "VLLM_REASONING_PARSER", "VLLM_TOOL_PARSER", "VLLM_SERVE_EXTRA", "SB_KEEP_REASONING", "VLLM_MAX_MODEL_LEN",
-              "GPU_UTIL", "VLLM_SPECULATIVE_CONFIG", "EVAL_UPLOAD_EVERY_S", "EVAL_SAFETY_MARGIN_S"):
+              "GPU_UTIL", "VLLM_SPECULATIVE_CONFIG", "EVAL_UPLOAD_EVERY_S", "EVAL_SAFETY_MARGIN_S", "CODE_TAR", "CODE_TAR_REPO"):
         if os.environ.get(k):
             env[k] = os.environ[k]
+    # The container re-imports this file without TIMEOUT_MIN, so its own MODAL_TIMEOUT_S would be the 60 s fallback.
+    env["MODAL_TIMEOUT_S"] = str(MODAL_TIMEOUT_S)
     if env.get("ITEMS_TAR") and "DATA_REPO" not in env:
         env["DATA_REPO"] = "rahulsingh22/sensorbench"
     out = run_eval.remote(model, eval_args, env)
