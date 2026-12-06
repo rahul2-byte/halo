@@ -35,7 +35,8 @@ bash /workspace/sensorbench/scripts/hf_jobs/install_sci_libs.sh "$(command -v py
 cd /workspace
 # Our Halo files over the image's v1.3.0, sha-checked: aborts (nothing copied) if the image's Halo is any other version.
 # Runs before the config check, so the check and the trainer both import our code.
-python3 /jobs/halo_overlay.py --manifest /workspace/sb/halo_overlay.tsv --image-root /workspace/halo --source-root /workspace/sb/halo
+# Manifest paths are repo-relative (halo/...): the image root is /workspace, the snapshot root is /workspace/sb.
+python3 /jobs/halo_overlay.py --manifest /workspace/sb/halo_overlay.tsv --image-root /workspace --source-root /workspace/sb
 # The same parse and refusals the trainer applies, against the live job env (set -e: a failure stops here, before vLLM wait and training).
 # It re-downloads the data, so the lock-down below comes after it.
 python3 /jobs/config_check.py "$CFG" --rollout_server_url="$SERVER_URL" "$@"
