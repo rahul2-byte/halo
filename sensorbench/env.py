@@ -150,6 +150,7 @@ class EpisodeResult:
     completed: bool
     stats: dict[str, Any] = field(default_factory=dict)
     turns: list[dict] = field(default_factory=list)  # one record per user turn: objective, counts, tokens, wall_s
+    sandbox_network: str = "unknown"  # the sandbox's network mode (sandbox.py), so a run records what confined it
 
 
 # policy(messages, tools) -> assistant message dict {"content": str, "tool_calls": [...]|None}
@@ -251,7 +252,8 @@ def run_episode(
     objective = sum(r["objective"] for r in records) / len(records)
     stats = episode_stats(messages)
     stats["format_ok"] = all(r["format_ok"] for r in records)
-    return EpisodeResult(messages, objective, completed, stats, records)
+    return EpisodeResult(messages, objective, completed, stats, records,
+                         sandbox_network=getattr(sandbox, "network_mode", "unknown"))
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -407,6 +409,7 @@ if HALO_AVAILABLE:
         @contextmanager
         def _episode_binding(self, trajectory):
             trajectory.info["sb_t0"] = time.time()  # episode wall clock, for the EPISODE_TIMING line
+            trajectory.info["sb_network"] = getattr(self.sandbox, "network_mode", "unknown")
             with super()._episode_binding(trajectory):
                 token = _ACTIVE_SESSION.set(self._session_for(trajectory))
                 try:

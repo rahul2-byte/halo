@@ -5,6 +5,7 @@ import asyncio
 import contextvars
 import logging
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
@@ -22,6 +23,11 @@ from halo.inference.response import ENGINE_CUT_FINISH_REASONS, FINISH_REASON_ABO
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 
 logger = logging.getLogger(__name__)
+
+# A sync environment's call (a sandbox run, up to its code timeout) holds one of these threads. An actor process hosts
+# every episode routed to it, so the default pool (min(32, cpus + 4)) queues calls on a small node. Threads start on
+# demand, so the size costs nothing while idle.
+offload_executor = ThreadPoolExecutor(max_workers=64, thread_name_prefix="episode-offload")
 
 # What an engine's client error says, lowercased, when the conversation outgrew the context (vLLM, SGLang, OpenAI).
 _CONTEXT_OVERFLOW_MARKERS = ("context length", "maximum model length", "context_length_exceeded")
@@ -234,7 +240,9 @@ class EpisodeDispatcher:
         self._context = None if self._is_async else contextvars.copy_context()
 
     async def _offload(self, fn, *args):
-        return await asyncio.get_running_loop().run_in_executor(None, partial(self._context.run, fn, *args))
+        return await asyncio.get_running_loop().run_in_executor(
+            offload_executor, partial(self._context.run, fn, *args)
+        )
 
     async def reset(
         self, prompts: list[str | list[dict[str, str]]], contexts: list[dict[str, Any] | None]

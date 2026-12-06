@@ -152,13 +152,31 @@ def _run_argv(argv: list[str], cwd: str | None, env: dict, timeout: float, memor
     return RunResult(dec(out), dec(err), proc.returncode, timed_out, timeout)
 
 
+# Python-level network guard, run in every worker and stateless child before model code. It is the fallback when the
+# kernel cannot give the child its own network namespace (no CAP_SYS_ADMIN, e.g. HF Jobs): it stops ordinary socket
+# use, but it is not a boundary against code that calls _socket or ctypes directly. A namespace is the real block.
+_NET_GUARD_SRC = r'''
+import errno as _errno, socket as _socket_mod
+def _net_blocked(*_args, **_kwargs):
+    raise OSError(_errno.EPERM, "network access is blocked in the sandbox")
+for _name in ("connect", "connect_ex", "sendto", "sendmsg"):
+    setattr(_socket_mod.socket, _name, _net_blocked)
+_socket_mod.create_connection = _net_blocked
+'''
+
+# Stateless runs: the guard, then the code from argv (``python -I -c BOOT code``), so the guard is in place first.
+_STATELESS_BOOT = _NET_GUARD_SRC + r'''
+import sys
+exec(compile(sys.argv.pop(1), "<string>", "exec"), {"__name__": "__main__"})
+'''
+
 # --------------------------------------------------------------------------------------------------------------
 # Stateful mode: one long-lived worker per session. Requests/responses are length-prefixed JSON (4-byte big-endian
 # length) over the worker's stdin/stdout pipes. The worker dup()s those pipes to private fds and points fds 0/1 at
 # /dev/null, so nothing the model code prints (or reads) can touch the framing; model stdout/stderr are captured
 # in memory per call. Same rlimits/env/jail as stateless runs; only RLIMIT_CPU is re-armed per call.
 # --------------------------------------------------------------------------------------------------------------
-_WORKER_SRC = r'''
+_WORKER_SRC = _NET_GUARD_SRC + r'''
 import json, os, resource, struct, sys, traceback
 CAP = %d
 class Cap:
@@ -352,11 +370,12 @@ class _SubprocessSession(_DirSession):
         if self.stateful:
             return self._run_stateful(code, timeout)
         env = dict(_CHILD_ENV, HOME=self.workdir)
-        return _run_argv([sys.executable, "-I", "-c", code], self.workdir, env, timeout, self.memory_mb)
+        return _run_argv([sys.executable, "-I", "-c", _STATELESS_BOOT, code], self.workdir, env, timeout, self.memory_mb)
 
 
 class SubprocessBackend:
     name, confined = "subprocess", False
+    network_mode = "python-guard"  # unconfined: no namespace, only the Python guard
 
     def __init__(self, memory_mb: int = DEFAULT_MEMORY_MB, **_):
         self.memory_mb = memory_mb
@@ -433,6 +452,7 @@ class _BwrapSession(_DirSession):
 
 class BwrapBackend:
     name, confined = "bwrap", True
+    network_mode = "bwrap-netns"  # --unshare-all: the kernel gives the jail an empty network namespace
 
     def __init__(self, memory_mb: int = DEFAULT_MEMORY_MB, **_):
         self.bwrap = shutil.which("bwrap")
@@ -555,8 +575,8 @@ class _UidJailSession(_DirSession):
             return self._run_stateful(code, timeout)
         b = self.backend
         pre = _jail_preexec(b.uid, b.gid, b.memory_mb, timeout, b.net_isolated, b.nproc)
-        return _run_argv([sys.executable, "-I", "-c", code], self.workdir, scrubbed_env(self.workdir), timeout,
-                         b.memory_mb, preexec=pre)
+        return _run_argv([sys.executable, "-I", "-c", _STATELESS_BOOT, code], self.workdir,
+                         scrubbed_env(self.workdir), timeout, b.memory_mb, preexec=pre)
 
 
 class UidJailBackend:
@@ -580,8 +600,10 @@ class UidJailBackend:
             self.net_isolated = True
         except Exception:
             if not _net_warned:
-                log.warning("uidjail: cannot unshare the network namespace; network is NOT isolated")
+                log.warning("uidjail: cannot unshare a network namespace (no CAP_SYS_ADMIN); model code gets only "
+                            "the Python socket guard")
                 _net_warned = True
+        self.network_mode = "netns+python-guard" if self.net_isolated else "python-guard"
 
     def open_session(self, files: Mapping[str, bytes], stateful: bool = False):
         return _UidJailSession(self, files, stateful)
@@ -622,6 +644,7 @@ class HaloBackend:
         from halo.environments.sandbox.factory import build_sandbox
 
         self.name = f"halo:{halo_backend}"
+        self.network_mode = f"halo:{halo_backend}"  # Halo's own isolation; not inspected here
         self._ex = build_sandbox(halo_backend, memory_limit_mb=memory_mb, **options)
         self.confined = bool(getattr(self._ex, "isolated", False))
 
@@ -655,6 +678,17 @@ def _unconfined(memory_mb):
 
 
 def make_sandbox(backend: str = "auto", memory_mb: int = DEFAULT_MEMORY_MB, **options):
+    """The sandbox chosen by :func:`_select_backend`, with its backend and network mode logged once at startup."""
+    chosen = _select_backend(backend, memory_mb, **options)
+    if chosen.network_mode == "python-guard":
+        log.warning("sandbox backend %s, network mode python-guard: no kernel network namespace, so model code is only "
+                    "blocked by the Python socket guard", chosen.name)
+    else:
+        log.info("sandbox backend %s, network mode %s", chosen.name, chosen.network_mode)
+    return chosen
+
+
+def _select_backend(backend: str, memory_mb: int, **options):
     """``auto``: Halo bubblewrap -> our bwrap -> uidjail (root) -> unconfined subprocess; each must pass a probe run."""
     if backend in ("bubblewrap", "modal", "remote", "baseten", "local"):
         return HaloBackend(backend, memory_mb=memory_mb, **options)
