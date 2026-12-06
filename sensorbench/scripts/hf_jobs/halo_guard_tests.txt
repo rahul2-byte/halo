@@ -1,26 +1,14 @@
-# In-image guard (env_grpo_ng_trainer.sh): CPU tests of the Halo modules our overlay replaces, run on the overlaid code
-# before the config check and before any GPU work. One repo-relative path per line; each must exist in the repo's tests/
-# (sensorbench/tests/test_phase_guard_order.py checks that). The image runs Halo v1.3.0 except the overlaid files, so a
-# test that imports a module this repo changed without overlaying it (the list below) would test the wrong code and is
-# left out: the 38 tests that import overlaid modules minus these.
-# Left out (18 of the 38 that import an overlaid module): 17 import a changed, non-overlaid module (e.g. halo.environments.episodes.messages, halo.environments.protocols.mcp, halo.weight_sync.clients.*, halo.models.moe.family_specs, halo.distributed.expert_parallel.families.inkling2); test_reference_rl_metrics.py imports scripts/, which the code snapshot does not ship.
+# In-image guard (pre_gpu.sh, run by the trainer and by the CPU preflight before any GPU work): CPU tests of the Halo
+# modules our overlay replaces, run on the overlaid code. One repo-relative path per line; each must exist in the repo's
+# tests/ (sensorbench/tests/test_phase_guard_order.py checks that).
+# The image runs Halo v1.3.0 plus the overlaid files, so a guard file must import only code the job has. The check is
+# guard_closure.py (run by test_every_guard_file_runs_only_code_the_image_has): it follows each file's halo imports,
+# package __init__ files included, and fails on any file this repo changed from v1.3.0 without overlaying it.
+# Left out: the GRPO trainer wiring tests (tests/cpu/grpo/*, tests/cpu/trainers/test_phase_timers.py's trainer tests,
+# tests/cpu/environments/*). Their import closure reaches changed, non-overlaid Halo modules (halo/hardware.py,
+# halo/environments/episodes/messages.py, ...), so they would test the image's v1.3.0 copies. Shipping those files
+# changes the trained code and needs its own approval.
+tests/cpu/diagnostics/test_diagnostic_guard.py
 tests/cpu/diagnostics/test_phase_events.py
-tests/cpu/environments/test_effort_interaction_budgets.py
-tests/cpu/environments/test_ray_engine_abort_retry.py
-tests/cpu/environments/test_ray_timed_out_episode_masked.py
-tests/cpu/environments/test_sandbox_faults.py
-tests/cpu/grpo/test_env_batch_fence_placement.py
-tests/cpu/grpo/test_env_ragged_eval_batch_uniform_raise.py
-tests/cpu/grpo/test_env_trainer_wiring.py
-tests/cpu/grpo/test_env_zero_gradient_rounds.py
-tests/cpu/grpo/test_grpo_advantage_application_equivalence.py
-tests/cpu/grpo/test_grpo_failloud_guards.py
-tests/cpu/grpo/test_grpo_prefetch_exactly_once.py
-tests/cpu/grpo/test_grpo_update_breaker_and_group_effort.py
-tests/cpu/grpo/test_loss_forward_weights.py
-tests/cpu/grpo/test_maxrl_advantages.py
-tests/cpu/grpo/test_online_packed_rounds.py
-tests/cpu/grpo/test_packed_round_scoring.py
-tests/cpu/grpo/test_routing_replay_loss_forward.py
-tests/cpu/grpo/test_row_spans_stash.py
-tests/cpu/trainers/test_phase_timers.py
+tests/cpu/diagnostics/test_phase_timer_accounting.py
+tests/cpu/environments/test_engine_view_carry.py

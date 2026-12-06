@@ -17,9 +17,11 @@ HALO_OVERLAY=(
   halo/diagnostics/phase_events.py
   halo/diagnostics/phase_timers.py
   halo/diagnostics/micro_batch_shape.py
+  halo/diagnostics/diagnostic_guard.py
   halo/trainers/grpo/environmental/step_batch.py
   halo/trainers/grpo/phase_timing.py
   halo/environments/rollouts/episode_loop.py
+  halo/environments/episodes/messages.py
 )
 : > "$STAGE/halo_overlay.tsv"
 for f in "${HALO_OVERLAY[@]}"; do
@@ -33,6 +35,11 @@ mkdir -p "$STAGE/tests" && cp -r tests/. "$STAGE/tests/"
 # Halo's vLLM-server build files (not in the trainer image): used by vllm_env.sh to build the rollout server in-job.
 mkdir -p "$STAGE/docker" && cp -r docker/vllm "$STAGE/docker/" && cp docker/engine_source_patch.py docker/nccl_pin.py "$STAGE/docker/" && cp uv.lock "$STAGE/"
 find "$STAGE" \( -name __pycache__ -o -name .pytest_cache -o -name data -o -name checkpoints -o -name .git -o -name '.env*' \) -prune -exec rm -rf {} +
+# The snapshot's hash (snapshot_hash.py): the CPU preflight recomputes it over its download and must match, and the GPU
+# launcher refuses a pass for any other hash. Written after hashing, so the file itself is not in the hash.
+SNAP_SHA="$(python3 "$HERE/snapshot_hash.py" "$STAGE")"
+echo "$SNAP_SHA" > "$STAGE/snapshot.sha256"
+echo "snapshot_sha=$SNAP_SHA"
 hf repos create "$CODE_REPO" --repo-type dataset --private --exist-ok >/dev/null
 hf upload "$CODE_REPO" "$STAGE" . --repo-type dataset --delete "*" --commit-message "code snapshot $(date -u +%FT%TZ)"
 echo "pushed -> $CODE_REPO"

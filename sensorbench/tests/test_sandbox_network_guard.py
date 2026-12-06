@@ -106,3 +106,26 @@ def test_pure_episode_records_network_mode():
     sandbox = SubprocessBackend()
     res = run_episode(policy, {"prompt": "q", "answer": {"value": 1}}, sandbox, "/nonexistent", max_turns=1)
     assert res.sandbox_network == "python-guard"
+
+
+@pytest.mark.parametrize("stateful", [False, True])
+def test_a_fresh_import_of_the_socket_base_module_is_refused(stateful, listener):
+    port = listener.getsockname()[1]
+    sess = SubprocessBackend().open_session(CSV, stateful=stateful)
+    try:
+        r = sess.run(f"import _socket\n_socket.socket().connect(('127.0.0.1', {port}))\nprint('connected')", timeout=15.0)
+    finally:
+        sess.close()
+    assert not r.ok and "connected" not in r.stdout
+    assert "ModuleNotFoundError: import of _socket halted" in r.stderr
+    assert not _accepted(listener)
+
+
+@pytest.mark.parametrize("stateful", [False, True])
+def test_the_guard_leaves_pandas_and_the_socket_module_working(stateful):
+    sess = SubprocessBackend().open_session(CSV, stateful=stateful)
+    try:
+        r = sess.run("import pandas as pd, socket\nprint(pd.DataFrame({'a': [1, 2]}).a.sum(), socket.AF_INET > 0)")
+    finally:
+        sess.close()
+    assert r.ok and r.stdout.strip() == "3 True"

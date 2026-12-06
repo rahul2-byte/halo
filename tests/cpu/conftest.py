@@ -11,6 +11,7 @@ import tempfile
 
 import pytest
 
+from tests.common.fake_clock import clock  # noqa: F401  (a fixture the phase-timer tests share)
 from tests.common.scratch import SCRATCH_DIR_TAG
 
 # Per process: an xdist worker inherits the controller's value and replaces it with its own. A test's

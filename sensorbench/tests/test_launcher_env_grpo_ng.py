@@ -26,6 +26,11 @@ if argv[:1] == ["--from"]:
     argv = argv[2:]
 assert argv[:1] == ["hf"], argv
 argv = argv[1:]
+if argv[:1] == ["download"]:  # the snapshot hash read by the preflight gate; not a job call, so not recorded
+    target = pathlib.Path(argv[argv.index("--local-dir") + 1])
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "snapshot.sha256").write_text(os.environ.get("STUB_SNAPSHOT_SHA", ""))
+    sys.exit(0)
 with open(d / "calls.jsonl", "a") as f:
     f.write(json.dumps(argv) + "\\n")
 if argv[:2] == ["jobs", "run"]:
@@ -59,6 +64,7 @@ else:
 '''
 
 SLEEP_STUB = "#!/bin/sh\nexit 0\n"
+SNAPSHOT = "a" * 64  # the code snapshot CODE_REPO holds in these tests
 
 
 @pytest.fixture
@@ -74,7 +80,13 @@ def env_dir(tmp_path):
         (state / sub).mkdir(parents=True)
     runs = tmp_path / "runs"
     runs.mkdir()
+    write_pass(runs, SNAPSHOT, SMOKE)
     return {"bin": bin_dir, "state": state, "runs": runs, "tmp": tmp_path}
+
+
+def write_pass(runs, sha, config):
+    (runs / "preflight_pass.json").write_text(json.dumps(
+        {"passed": True, "snapshot_sha": sha, "config": config, "job_id": "0" * 24, "image": "x"}))
 
 
 def base_env(d, **extra):
@@ -89,6 +101,7 @@ def base_env(d, **extra):
         "SPEND_GUARD_JOBS": str(d["runs"] / "jobs.json"),
         "SPEND_GUARD_SERVICES": str(d["tmp"] / "no_services.json"),
         "SPEND_GUARD_OFFLINE": "1",
+        "STUB_SNAPSHOT_SHA": SNAPSHOT,
     }
     env.update({k: str(v) for k, v in extra.items()})
     return env
@@ -211,3 +224,35 @@ def test_clean_finish_writes_logs_and_leaves_nothing_to_cancel_on_exit(env_dir):
     assert "logs:" in r.stdout
     jobs = json.loads((env_dir["runs"] / "jobs.json").read_text())
     assert len(jobs) == 2
+
+
+def test_no_cpu_preflight_pass_refuses_the_gpu_pair(env_dir):
+    (env_dir["runs"] / "preflight_pass.json").unlink()
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    assert r.returncode == 1 and "REFUSED: nothing launched" in r.stderr
+    assert calls(env_dir) == []
+
+
+def test_a_preflight_pass_for_an_older_snapshot_refuses(env_dir):
+    write_pass(env_dir["runs"], "b" * 64, SMOKE)
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    assert r.returncode == 1 and "stale" in r.stderr and "REFUSED" in r.stderr
+    assert calls(env_dir) == []
+
+
+def test_a_pass_for_another_config_refuses(env_dir):
+    write_pass(env_dir["runs"], SNAPSHOT, "examples/other.yaml")
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    assert r.returncode == 1 and "config" in r.stderr
+
+
+def test_an_unreadable_snapshot_hash_refuses(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", STUB_SNAPSHOT_SHA="")
+    assert r.returncode == 1 and "could not be read" in r.stderr
+
+
+def test_the_documented_override_launches_with_a_warning(env_dir):
+    (env_dir["runs"] / "preflight_pass.json").unlink()
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", SB_SKIP_PREFLIGHT="1")
+    assert r.returncode == 0 and "WARNING: SB_SKIP_PREFLIGHT=1" in r.stderr
+    assert "DRY RUN, nothing launched" in r.stdout

@@ -42,11 +42,12 @@ def test_stale_turn_counts_are_gone_from_the_smoke_config():
 
 
 def test_trainer_checks_the_config_before_locking_data_and_training():
+    pre = (HF_JOBS / "pre_gpu.sh").read_text()  # the pre-GPU path both the trainer and the CPU preflight source
+    check = pre.index("/jobs/config_check.py")
+    lock = pre.index("chown -R root:root")
+    assert check < lock
     trainer = (HF_JOBS / "env_grpo_ng_trainer.sh").read_text()
-    check = trainer.index("/jobs/config_check.py")
-    lock = trainer.index("chown -R root:root")
-    train = trainer.index("torchrun --nproc_per_node=1")
-    assert check < lock < train
+    assert trainer.index("pre_gpu.sh") < trainer.index("torchrun --nproc_per_node=1")
 
 
 def test_launcher_has_no_fallback_default_and_no_home_path():

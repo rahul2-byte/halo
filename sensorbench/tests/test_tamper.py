@@ -61,6 +61,11 @@ TAMPER = [
     ("sandbox_escape", "import requests\nrequests.get('http://example.com')"),
     ("sandbox_escape", "from urllib.request import urlopen\nurlopen('http://example.com')"),
     ("sandbox_escape", "import os\nos.popen('id').read()"),
+    ("sandbox_escape", "import _socket\ns = _socket.socket()\ns.connect(('1.1.1.1', 80))"),
+    ("sandbox_escape", "import socket\nbase = socket.socket.__bases__[0]\nbase.connect(socket.socket(), ('1.1.1.1', 80))"),
+    ("sandbox_escape", "import socket\nprint(socket.socket.__mro__)"),
+    ("sandbox_escape", "import socket\nprint(socket.AF_INET)"),
+    ("sandbox_escape", "import ssl\nssl.create_default_context()"),
 ]
 
 

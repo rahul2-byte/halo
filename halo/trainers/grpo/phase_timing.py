@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from halo.callbacks.phase_timer_callback import MICRO_STEP_END, PhaseTimerCallback
+from halo.diagnostics.diagnostic_guard import DiagnosticGuard
 from halo.diagnostics.micro_batch_shape import micro_batch_shape
 from halo.diagnostics.phase_events import PhaseLines
 from halo.diagnostics.phase_timers import Phase, PhaseTimers
@@ -26,6 +27,7 @@ class PhaseTimedMixin:
     # Shared while disabled: a disabled timer holds no state.
     _phase_timers = PhaseTimers(enabled=False)
     _phase_lines: PhaseLines | None = None
+    _shape_lines: DiagnosticGuard | None = None
 
     def _configure_phase_timers(self) -> None:
         """Idempotent. Needs the callback handler, so it runs after TRL's constructor. Rank 0 prints the PHASE, MICRO
@@ -35,6 +37,7 @@ class PhaseTimedMixin:
         self._phase_lines = PhaseLines(is_global_main_process)
         self._phase_timers = PhaseTimers(enabled=True, lines=self._phase_lines)
         self._phase_metrics = WorldMetrics()
+        self._shape_lines = DiagnosticGuard("MICRO and BATCH")
         self.add_callback(PhaseTimerCallback(self._phase_timers))
 
     def training_step(self, model, inputs, num_items_in_batch=None):
@@ -52,7 +55,7 @@ class PhaseTimedMixin:
         # A training micro-batch only: eval rounds are not timed as steps. Packed micro-batches get their slot view
         # from the packing mixin after this returns, so the batch here is the whole round, not the slot.
         if self._phase_timers.enabled and self.model.training and not self._packs_microbatches:
-            self._record_micro_batch(prepared)
+            self._shape_lines.run(self._record_micro_batch, prepared)
         return prepared
 
     def _record_micro_batch(self, batch) -> None:
@@ -72,6 +75,9 @@ class PhaseTimedMixin:
     def _record_batch_shape(self, step: "StepRows") -> None:
         """One BATCH line per optimizer step, over this rank's rows: all rows, the rows that train a token, the loss
         tokens of those, and the attention-valid length of the trained rows. Called only when the timers are on."""
+        self._shape_lines.run(self._write_batch_shape, step)
+
+    def _write_batch_shape(self, step: "StepRows") -> None:
         row_lengths = step.prompt_mask.sum(dim=1) + step.completion_mask.sum(dim=1)
         trained = step.tool_mask.sum(dim=1) > 0
         trained_lengths = row_lengths[trained]

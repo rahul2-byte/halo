@@ -156,18 +156,27 @@ def _run_argv(argv: list[str], cwd: str | None, env: dict, timeout: float, memor
 # kernel cannot give the child its own network namespace (no CAP_SYS_ADMIN, e.g. HF Jobs): it stops ordinary socket
 # use, but it is not a boundary against code that calls _socket or ctypes directly. A namespace is the real block.
 _NET_GUARD_SRC = r'''
-import errno as _errno, socket as _socket_mod
+import errno as _errno, socket as _socket_mod, sys as _sys_mod
 def _net_blocked(*_args, **_kwargs):
     raise OSError(_errno.EPERM, "network access is blocked in the sandbox")
 for _name in ("connect", "connect_ex", "sendto", "sendmsg"):
     setattr(_socket_mod.socket, _name, _net_blocked)
 _socket_mod.create_connection = _net_blocked
+# socket.py kept its own reference to _socket, so the guard above still works; a fresh `import _socket` in model code now
+# fails. The base class is still reachable through socket.socket.__bases__ (the tamper scan flags that).
+_sys_mod.modules["_socket"] = None
 '''
 
-# Stateless runs: the guard, then the code from argv (``python -I -c BOOT code``), so the guard is in place first.
+# Stateless runs: the guard, then the model's code from argv (``python -I -c BOOT code``). The model's code runs in its
+# own namespace under the filename "<string>", as ``python -I -c code`` runs it, and an uncaught exception prints the
+# traceback without the boot frame, so the text the model reads matches a plain ``python -I -c code`` run.
 _STATELESS_BOOT = _NET_GUARD_SRC + r'''
-import sys
-exec(compile(sys.argv.pop(1), "<string>", "exec"), {"__name__": "__main__"})
+import sys as _s
+def _plain_excepthook(et, ev, tb):
+    rest = tb.tb_next if tb is not None else None
+    _s.__excepthook__(et, ev.with_traceback(rest), rest)
+_s.excepthook = _plain_excepthook
+exec(compile(_s.argv.pop(1), "<string>", "exec"), {"__name__": "__main__"})
 '''
 
 # --------------------------------------------------------------------------------------------------------------

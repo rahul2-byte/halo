@@ -146,6 +146,15 @@ if [ -n "${CAP_USD:-}" ] && python3 -c "import sys; sys.exit(0 if $GUARD_COST > 
   echo "REFUSED: worst-case \$$GUARD_COST (with fallbacks: ${VLLM_FALLBACK_FLAVORS:-none}) is above CAP_USD=$CAP_USD. Nothing launched." >&2; exit 1
 fi
 spend_guard_check "$GUARD_COST"
+# CPU preflight gate (preflight_cpu.sh): a GPU launch needs a pass for the code snapshot now on CODE_REPO and for this config.
+# SB_SKIP_PREFLIGHT=1 turns the gate off for one launch; the launch log records the override.
+if [ "${SB_SKIP_PREFLIGHT:-0}" = 1 ]; then
+  echo "WARNING: SB_SKIP_PREFLIGHT=1: launching without a CPU preflight pass for the current snapshot ($(date -u +%FT%TZ))." | tee -a "$RUNS/${TAG}_launch.log" >&2
+else
+  SNAP_SHA="$(current_snapshot_sha || true)"
+  python3 "$HERE/preflight_gate.py" "$RUNS/preflight_pass.json" "$SNAP_SHA" "$CFG" || {
+    echo "REFUSED: nothing launched. Run preflight_cpu.sh for this snapshot and config first (SB_SKIP_PREFLIGHT=1 overrides, documented)." >&2; exit 1; }
+fi
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY RUN, nothing launched. Commands (token passed by name only, never printed):"
   echo "# launch order: ${LAUNCH_ORDER}; vLLM fallbacks if refused (trainer-first only): ${VLLM_FALLBACK_FLAVORS:-none}"
@@ -158,13 +167,6 @@ if [ "${DRY_RUN:-0}" = 1 ]; then
 fi
 
 VID=""; TID=""
-stage() { # job id -> stage string, or ERR
-  hf jobs inspect "$1" --json 2>/dev/null | python3 -c '
-import sys,json
-d=json.load(sys.stdin); d=d[0] if isinstance(d,list) else d
-s=d.get("status",{}); print((s.get("stage") if isinstance(s,dict) else s) or "UNKNOWN")' 2>/dev/null || echo ERR
-}
-terminal() { case "$1" in COMPLETED|ERROR|CANCELED|CANCELLED|DELETED|TIMEOUT|FAILED) return 0;; *) return 1;; esac; }
 cancel_all() {
   for j in "$TID" "$VID"; do
     if [ -n "$j" ]; then
@@ -178,8 +180,8 @@ cancel_unfinished() {
   local j s
   for j in "$TID" "$VID"; do
     [ -n "$j" ] || continue
-    s="$(stage "$j")"
-    terminal "$s" && continue
+    s="$(job_stage "$j")"
+    job_terminal "$s" && continue
     [ "$s" = CANCELING ] && continue
     if hf jobs cancel "$j" >/dev/null 2>&1; then echo "cancel sent on exit (stage $s): $j"; else echo "cancel failed or already ended on exit (stage $s): $j" >&2; fi
   done
@@ -199,28 +201,17 @@ launch() { # name cmd...
   if [ -z "$id" ]; then echo "launch of $name failed, no id= line in output (full output in $LAUNCH_LOG):" >&2; printf '%s\n' "$out" | sed 's/^/  | /' >&2; return 1; fi
   echo "$id"
 }
-register() { # id what flavor rate timeout_min log
-  python3 - "$RUNS/jobs.json" "$1" "$2" "$3" "$5" "$4" "$6" <<'PY'
-import sys,json,datetime,os
-p,jid,what,flv,tmo,rate,log=sys.argv[1:]
-try: d=json.load(open(p))
-except Exception: d=[]
-d.append(dict(job_id=jid,what=what,task=os.environ.get("TASK_ID","G1"),flavor=flv,timeout_min=int(tmo),cost_cap_usd=round(int(tmo)/60*float(rate),2),
-  started_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),log=log))
-json.dump(d,open(p,"w"),indent=1)
-PY
-}
 
 launch_vllm() { # sets VID; returns 1 on failure
   VID=$(launch vllm "${VLLM_CMD[@]}") || VID=""
   [ -n "$VID" ] || return 1
-  register "$VID" "${WHAT_PREFIX}: vLLM rollout server (network group)" "$VLLM_FLAVOR" "$VLLM_RATE" "$VLLM_MIN" "runs/${TAG}_vllm.log"
+  register_job "$VID" "${WHAT_PREFIX}: vLLM rollout server (network group)" "$VLLM_FLAVOR" "$VLLM_RATE" "$VLLM_MIN" "runs/${TAG}_vllm.log"
   echo "vLLM job:    $VID (${VLLM_FLAVOR} \$${VLLM_RATE}/h)"
 }
 launch_trainer() {
   TID=$(launch trainer "${TRAIN_CMD[@]}") || TID=""
   [ -n "$TID" ] || return 1
-  register "$TID" "${WHAT_PREFIX}: trainer (network group)" "$TRAINER_FLAVOR" "$TRAINER_RATE" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
+  register_job "$TID" "${WHAT_PREFIX}: trainer (network group)" "$TRAINER_FLAVOR" "$TRAINER_RATE" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
   echo "trainer job: $TID (${TRAINER_FLAVOR} \$${TRAINER_RATE}/h)"
 }
 pinned() { grep -q "not available where network group" "$LAUNCH_LAST" 2>/dev/null; }
@@ -245,7 +236,7 @@ RC=0; bad=0
 T0=$SECONDS   # start of the watch; the SCHEDULING guard measures from here
 while :; do
   sleep 30
-  ts=$(stage "$TID"); vs=$(stage "$VID")
+  ts=$(job_stage "$TID"); vs=$(job_stage "$VID")
   echo "$(date -u +%H:%M:%S) trainer=$ts vllm=$vs"
   if [ "$ts" = ERR ] || [ "$vs" = ERR ]; then
     bad=$((bad+1)); if [ $bad -ge 10 ]; then echo "cannot inspect jobs; cancelling"; RC=2; break; fi
@@ -253,8 +244,8 @@ while :; do
   if { [ "$ts" = SCHEDULING ] || [ "$vs" = SCHEDULING ]; } && [ $((SECONDS - T0)) -ge $((SCHED_MAX_MIN * 60)) ]; then
     echo "SCHEDULING GUARD: still waiting after ${SCHED_MAX_MIN} min (trainer=$ts vllm=$vs); cancelling both so one job is not paid for while the other waits"; RC=3; break
   fi
-  if terminal "$ts"; then [ "$ts" = COMPLETED ] || RC=1; break; fi
-  if terminal "$vs"; then echo "vLLM ended first; cancelling trainer"; RC=1; break; fi
+  if job_terminal "$ts"; then [ "$ts" = COMPLETED ] || RC=1; break; fi
+  if job_terminal "$vs"; then echo "vLLM ended first; cancelling trainer"; RC=1; break; fi
 done
 cancel_all
 sleep 5
