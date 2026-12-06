@@ -119,7 +119,7 @@ gradient_accumulation_steps: 32        # 1 x 32 = 32 rows = 8 prompts x 4 genera
 num_train_epochs: 1.0
 learning_rate: 5.0e-05
 lr_scheduler_type: cosine
-warmup_steps: 1
+warmup_steps: 5
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
