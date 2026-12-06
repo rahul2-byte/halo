@@ -202,6 +202,8 @@ class StepBatchMixin:
             rollout_results, turns_per_traj, num_dummy_rows, self.async_config.train_on_sampled_tokens
         )
         step = self._stack_rows(rows, device)
+        if mode == "train" and self._phase_timers.enabled:
+            self._record_batch_shape(step)
         rollout_routing = self._assemble_rollout_routing(rows, step, mode)
         # Config- and mode-gated, so every rank agrees the bin count or none does.
         plan = (

@@ -1,10 +1,17 @@
 """The on-policy GRPO trainers' phase timers: the spans around the step loop's phases and their report at each log."""
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from halo.callbacks.phase_timer_callback import MICRO_STEP_END, PhaseTimerCallback
+from halo.diagnostics.phase_events import PhaseLines
 from halo.diagnostics.phase_timers import Phase, PhaseTimers
+from halo.runtime.ranks import is_global_main_process
 from halo.trainers.metrics.world_metrics import WorldMetrics
+
+if TYPE_CHECKING:
+    from halo.trainers.grpo.environmental.step_batch import StepRows
 
 PHASE_TIME_PREFIX = "phase_time/"
 
@@ -17,22 +24,59 @@ class PhaseTimedMixin:
     _log_phase_times = False
     # Shared while disabled: a disabled timer holds no state.
     _phase_timers = PhaseTimers(enabled=False)
+    _phase_lines: PhaseLines | None = None
 
     def _configure_phase_timers(self) -> None:
-        """Idempotent. Needs the callback handler, so it runs after TRL's constructor."""
+        """Idempotent. Needs the callback handler, so it runs after TRL's constructor. Rank 0 prints the PHASE, MICRO
+        and BATCH lines; every rank times its spans."""
         if not self._log_phase_times or self._phase_timers.enabled:
             return
-        self._phase_timers = PhaseTimers(enabled=True)
+        self._phase_lines = PhaseLines(is_global_main_process)
+        self._phase_timers = PhaseTimers(enabled=True, lines=self._phase_lines)
         self._phase_metrics = WorldMetrics()
         self.add_callback(PhaseTimerCallback(self._phase_timers))
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """The span holds the generation round a window's first micro-step triggers, whose own spans nest in it, so
         what it reports is the backward and the rest of the step's body."""
+        if self._phase_timers.enabled:
+            self._record_micro_batch(inputs)
         with self._phase_timers.span(Phase.MICRO_STEP):
             loss = super().training_step(model, inputs, num_items_in_batch)
         self._phase_timers.checkpoint(MICRO_STEP_END)
         return loss
+
+    def _record_micro_batch(self, inputs) -> None:
+        """One MICRO line per micro-batch: its rows, its real and trained tokens, and the padded width it runs at, so a
+        micro-batch that pads to a long row shows as ``tokens`` far below ``width``. Reads the batch, so it syncs."""
+        index = self._phase_timers.next_micro_batch()
+        prompt_ids, completion_ids = inputs["prompt_ids"], inputs["completion_ids"]
+        tokens = int(inputs["prompt_mask"].sum()) + int(inputs["completion_mask"].sum())
+        self._phase_lines.micro_batch(
+            self._phase_timers.current_step,
+            index,
+            prompt_ids.size(0),
+            tokens,
+            int(inputs["tool_mask"].sum()),
+            prompt_ids.size(1) + completion_ids.size(1),
+        )
+
+    def _record_batch_shape(self, step: "StepRows") -> None:
+        """One BATCH line per optimizer step, over this rank's rows: all rows, the rows that train a token, the loss
+        tokens of those, and the attention-valid length of the trained rows. Called only when the timers are on."""
+        row_lengths = step.prompt_mask.sum(dim=1) + step.completion_mask.sum(dim=1)
+        trained = step.tool_mask.sum(dim=1) > 0
+        trained_lengths = row_lengths[trained]
+        trained_rows = int(trained.sum())
+        has_rows = trained_rows > 0
+        self._phase_lines.batch_shape(
+            self._phase_timers.current_step,
+            step.prompt_ids.size(0),
+            trained_rows,
+            int(step.tool_mask.sum()),
+            int(trained_lengths.max()) if has_rows else 0,
+            float(trained_lengths.float().mean()) if has_rows else 0.0,
+        )
 
     def evaluate(self, *args, **kwargs):
         """COLLECTIVE. An eval round's spans are not the train step's: its wall time lands in ``unaccounted``."""

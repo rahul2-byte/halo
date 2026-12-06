@@ -315,3 +315,65 @@ def test_the_report_is_the_rank_mean_and_the_slowest_rank():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+class _RecordingLines:
+    """The line sink a timer prints to, recording each event in the order it happens."""
+
+    def __init__(self):
+        self.events: list[tuple] = []
+
+    def opened(self, step, name):
+        self.events.append(("opened", step, name))
+
+    def closed(self, step, name, seconds):
+        self.events.append(("closed", step, name, seconds))
+
+
+def test_each_span_prints_its_opening_and_its_closing_as_it_happens(clock):
+    lines = _RecordingLines()
+    timers = PhaseTimers(enabled=True, lines=lines)
+    timers.begin_run()
+    with timers.span("micro_step"):
+        clock[0] = 1.0
+        with timers.span("rollout", "host"):
+            clock[0] = 4.0
+        assert lines.events == [("opened", 1, "micro_step"), ("opened", 1, "rollout"), ("closed", 1, "rollout", 3.0)]
+    timers.finish_step()
+    assert lines.events[-1] == ("closed", 1, "micro_step", 4.0), "the closing line carries the inclusive time"
+
+    with timers.span("optimizer"):
+        pass
+    assert lines.events[-2:] == [("opened", 2, "optimizer"), ("closed", 2, "optimizer", 0.0)], "numbered from one"
+
+
+def test_a_checkpointed_phase_announces_its_start_and_prints_its_close_at_since(clock):
+    lines = _RecordingLines()
+    timers = PhaseTimers(enabled=True, lines=lines)
+    timers.begin_run()
+    timers.checkpoint(MICRO_STEP_END)
+    clock[0] = 2.5
+    timers.announce(Phase.OPTIMIZER)
+    assert lines.events == [("opened", 1, "optimizer")]
+    timers.since(MICRO_STEP_END, Phase.REDUCE)
+    assert lines.events[-1] == ("closed", 1, "reduce", 2.5)
+
+
+def test_a_suspended_block_prints_no_span_line(clock):
+    lines = _RecordingLines()
+    timers = PhaseTimers(enabled=True, lines=lines)
+    timers.begin_run()
+    with timers.suspended():
+        with timers.span("loss_forward"):
+            clock[0] = 4.0
+        timers.announce(Phase.OPTIMIZER)
+    assert lines.events == []
+
+
+def test_the_micro_batch_index_restarts_with_each_optimizer_step(clock):
+    timers = PhaseTimers(enabled=True)
+    timers.begin_run()
+    assert [timers.next_micro_batch(), timers.next_micro_batch()] == [1, 2]
+    timers.finish_step()
+    assert timers.current_step == 2
+    assert timers.next_micro_batch() == 1

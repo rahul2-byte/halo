@@ -9,6 +9,8 @@ from typing import Literal, NamedTuple
 
 import torch
 
+from halo.diagnostics.phase_events import PhaseLines
+
 # A CUDA event on the current stream, or the host clock without a GPU.
 BoundaryMark = torch.cuda.Event | float
 # ``"host"``: a phase that ends in a collective or a host read, so the host clock is already fenced. ``"stream"``: a
@@ -64,17 +66,36 @@ def seconds_between(start: BoundaryMark, end: BoundaryMark) -> float:
 
 class PhaseTimers:
     """Spans keyed by phase name, each reported at its exclusive time: a span's duration less its directly nested
-    spans'. Disabled, every method returns at once and records nothing."""
+    spans'. Disabled, every method returns at once and records nothing. With ``lines``, each span prints its opening
+    and its closing time (inclusive of nested spans) as it happens, which waits on the closing event."""
 
-    def __init__(self, enabled: bool) -> None:
+    def __init__(self, enabled: bool, lines: PhaseLines | None = None) -> None:
         self.enabled = enabled
+        self._lines = lines
         self._spans: list[_Span] = []
         self._open: list[str] = []
         self._checkpoints: dict[str, BoundaryMark] = {}
         self._steps = 0
+        self._finished_steps = 0
+        self._micro_batches = 0
         self._wall = 0.0
         self._step_started: float | None = None
         self._suspended = False
+
+    @property
+    def current_step(self) -> int:
+        """1-based number of the optimizer step in progress."""
+        return self._finished_steps + 1
+
+    def next_micro_batch(self) -> int:
+        """1-based index of the micro-batch starting now within the optimizer step in progress."""
+        self._micro_batches += 1
+        return self._micro_batches
+
+    def announce(self, name: str) -> None:
+        """Print that a phase timed by a checkpoint, not a span, has started."""
+        if self.enabled and self._lines is not None and not self._suspended:
+            self._lines.opened(self.current_step, name)
 
     def span(self, name: str, kind: SpanKind = "stream") -> AbstractContextManager[None]:
         """Time the block under ``name``, nested inside the span open around it."""
@@ -101,7 +122,7 @@ class PhaseTimers:
     def since(self, checkpoint: str, name: str) -> None:
         """Record a span called ``name`` from ``checkpoint`` to now."""
         if self.enabled and not self._suspended:
-            self._spans.append(_Span(name, None, self._checkpoints[checkpoint], mark_boundary()))
+            self._close(_Span(name, None, self._checkpoints[checkpoint], mark_boundary()))
 
     def begin_run(self) -> None:
         if self.enabled:
@@ -116,6 +137,8 @@ class PhaseTimers:
             self._wall += now - self._step_started
         self._step_started = now
         self._steps += 1
+        self._finished_steps += 1
+        self._micro_batches = 0
 
     def drain(self) -> dict[str, float]:
         """Seconds per optimizer step since the last drain, by phase, with :data:`UNACCOUNTED` the wall time no span
@@ -144,9 +167,16 @@ class PhaseTimers:
         parent = self._open[-1] if self._open else None
         start = time.perf_counter() if kind == "host" else mark_boundary()
         self._open.append(name)
+        if self._lines is not None:
+            self._lines.opened(self.current_step, name)
         try:
             yield
         finally:
             self._open.pop()
             end = time.perf_counter() if kind == "host" else mark_boundary()
-            self._spans.append(_Span(name, parent, start, end))
+            self._close(_Span(name, parent, start, end))
+
+    def _close(self, span: _Span) -> None:
+        self._spans.append(span)
+        if self._lines is not None:
+            self._lines.closed(self.current_step, span.name, seconds_between(span.start, span.end))

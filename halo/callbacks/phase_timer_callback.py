@@ -21,6 +21,7 @@ class PhaseTimerCallback(TrainerCallback):
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
         self._timers.since(MICRO_STEP_END, Phase.REDUCE)
         self._timers.checkpoint(_PRE_OPTIMIZER)
+        self._timers.announce(Phase.OPTIMIZER)
 
     def on_optimizer_step(self, args, state, control, **kwargs):
         self._timers.since(_PRE_OPTIMIZER, Phase.OPTIMIZER)
