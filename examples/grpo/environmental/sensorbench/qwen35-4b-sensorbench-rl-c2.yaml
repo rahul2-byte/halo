@@ -1,0 +1,138 @@
+# RL cycle 1 (TASKS.md 8.3): 60 steps x 8 prompts x 4 generations = 480 items, 1 epoch, from SFT wise075.
+# Data: rahulsingh22/sensorbench-q35-rl-c2 (private, DATA_REPO at launch): 170 items with n_correct<4 + 310 n_correct==4 stratified by template
+#   (seed 0), built from data/teacher_q35/pass4.jsonl. runs/rl_c1_pool.md has the counts. Pass DATA_REPO at launch.
+# Checkpoints: pushed every 10 steps to rahulsingh22/sensorbench-q35-rl-c1 (private).
+# Launch: sensorbench/scripts/hf_jobs/env_grpo_ng.sh with CONFIG=<this file> (the launcher's default; its serve flags are the
+#   eval's Qwen3.5 set: qwen3_coder tool parser, qwen3 reasoning parser, --language-model-only).
+# Start point: the merged SFT model (a full model: vLLM serves one model, config_check asserts served == trainer model).
+#
+# Environment = t16libs, the eval setting: up to 10 tool-capable turns + one forced final answer, stateful sandbox with sci libs,
+# efficient_libs prompt, turn reminder. Thinking on; the previous turn's reasoning is carried (see carry_reasoning below).
+#
+# Research-backed choices (adopt, not ablated; see the env_kwargs comments):
+#  - efficiency: length penalty on correct answers + per-tool-call cost. Kimi k1.5 (Team Kimi 2025), Arora & Zanette 2025
+#    "Training Language Models to Reason Efficiently", DAPO overlong penalty (Yu et al. 2025, arXiv:2503.14476).
+#  - DAPO dynamic sampling: Halo has no online filter; the RL pool is pre-filtered by family (make_rl_dataset.py
+#    --exclude-families) for the pilot, not here.
+#  - White Circle anti-hack: OFF for the smoke (the pilot adds it on ~25% of rollouts; see the run note).
+#
+# Halo can run any of these from the yaml alone; `PYTHONPATH=. torchrun --nproc_per_node=1 sensorbench/scripts/train_env_grpo.py <this file>`
+
+# START MODEL (single source: the launcher and config_check read this line). Confirmed by the main thread.
+model_name_or_path: rahulsingh22/sensorbench-q35-rl-c1-merged
+
+# LoRA RL (Schulman et al. 2025 "LoRA Without Regret": LoRA matches full fine-tuning for RL at low rank). Same r/alpha as SFT.
+# The trainer folds the adapter into the weights on every sync (rollout_adapter_sync: false, weight_push.py merge_lora),
+# so vLLM loads plain merged weights through its normal path.
+use_peft: true
+# Speed settings (runs/q35_grpo_speed2.md): one step of bounded staleness (the next rollouts run while this step trains),
+# a per-episode deadline (engine-serving seconds; a straggler is cancelled, not waited for), and an HTTP timeout for one
+# 8192-token turn: at ~133 tok/s single-stream that is ~62 s, so 150 s leaves room for queueing. episode_timeout 420 is
+# under 80% of the trainer's 60-min NCCL watchdog (env_grpo_ng_trainer.sh sets DIST_NCCL_TIMEOUT_MINUTES=60).
+# Step-speed levers (runs/rl_speed/trainer_levers.md). Chunked log-probs run each row through its own trimmed forward, so
+# the batch's padding (every row at the longest width) is no longer computed; a speed change, not a math change.
+use_chunked_grpo_logprobs: true
+# beta 0: no KL term, so the frozen reference model is never built and its logprob pass is skipped (step_batch.py
+# _compute_ref_logps returns None). Following DAPO (Yu et al. 2025, arXiv:2503.14476), which drops the KL.
+beta: 0.0
+# The importance weight comes from the loss forward's own log-probs, not a separate no-grad pass over the round's rows
+# (removes that pass; values differ only by forward noise). Accepted for this config: no score centering, no
+# balance_token_mass, num_iterations 1, aligned accumulation (32 = 32 rows per step), routing_replay none.
+loss_forward_importance_weights: true
+enable_prefetch: true
+prefetch_depth: 1
+episode_timeout: 420
+request_timeout: 150
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj_qkv
+- in_proj_z
+- in_proj_a
+- in_proj_b
+- out_proj
+- gate_proj
+- up_proj
+- down_proj
+# text_only_model is NOT accepted by environmental GRPO (trainer raises on it). Qwen3.5 loads whole (vision tower idle).
+attn_implementation: flash_attention_2 # launcher overrides this per flavor (flavor_attn): auto on h200
+
+environment_type: sensorbench
+max_turns: 10                          # tool-capable replies (baseline uses ~4.5 calls); +1 forced final
+environment_kwargs:
+  data_root: /workspace/data/sensorbench
+  sandbox_backend: auto
+  protect_paths: [/workspace/data/sensorbench/train.parquet]
+  code_timeout: 10
+  memory_limit_mb: 1024
+  # t16libs = the eval's setting
+  sci_libs: true
+  stateful_sandbox: true
+  prompt_variant: efficient_libs
+  turn_reminder: true
+  final_answer_on_limit: true
+  # Free local tamper rules (sensorbench/tamper.py); a flagged episode adds reward/tamper = -tamper_penalty.
+  tamper_penalty: 0.5
+  tamper_zero_objective: false
+  tamper_scan_final: false
+  # Earlier turns' reasoning: Halo's carry_reasoning sends the LAST assistant turn's reasoning only; the eval keeps all
+  # earlier turns (eval.sh keep_reasoning). Known gap, reported in runs/q35_grpo_smoke.md.
+  carry_reasoning: true
+  # Efficiency shaping (sensorbench/efficiency.py; Kimi k1.5 length penalty, Arora & Zanette 2025, DAPO overlong penalty):
+  # a correct answer loses up to 0.1 as its estimated tokens reach 4096; every tool turn costs 0.01. Fixed-budget form,
+  # not the group-normalised one of the papers (the env does not see the group).
+  efficiency_length_penalty: 0.1
+  efficiency_length_budget_tokens: 4096
+  efficiency_tool_call_penalty: 0.01
+
+rewards:
+  - source: environment                # exact-match objective -> reward/objective; shaping adds reward/tamper, reward/efficiency_*
+    weight: 1.0
+  # White Circle anti-hack: OFF in the smoke. The pilot adds it on ~25% of rollouts (runs/q35_grpo_smoke.md, pilot plan).
+
+dataset:
+- /workspace/data/sensorbench/train.parquet
+prompt_field: prompt
+answer_field: answer
+context_fields: [files, id, template]
+
+rollout_actor_budget: 64
+rollout_temperature: 0.7
+rollout_max_tokens: 8192               # per turn, as the eval
+max_train_row_tokens: 32768            # total sequence cap for a trained row
+rollout_max_episode_tokens: 14336      # generated-token budget per episode; the trajectory stops growing at it. Served with --max-model-len 32768
+rollout_thinking: true                 # Qwen3.5 hybrid thinking, as the eval
+
+num_generations: 4
+max_steps: 60
+seed: 42
+epsilon: 0.2
+scale_rewards: batch
+per_device_train_batch_size: 1         # micro-batch 1 (LoRA + checkpointing fits the 95 GB card)
+per_device_eval_batch_size: 8
+gradient_accumulation_steps: 32        # 1 x 32 = 32 rows = 8 prompts x 4 generations (same effective batch)
+num_train_epochs: 1.0
+learning_rate: 5.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 1
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+output_dir: /workspace/out/sensorbench-q35-rl-c1
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 10
+save_total_limit: 6
+save_only_model: true
+logging_steps: 1
+log_phase_times: true
+report_to: none
+log_completions: false                 # a rich table of every completion is ~14k lines per step
+push_to_hub: true
+hub_model_id: rahulsingh22/sensorbench-q35-rl-c2
+hub_private_repo: true
