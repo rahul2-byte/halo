@@ -25,8 +25,11 @@ SHA = "a" * 64
 CFG = "examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-smoke.yaml"
 
 
+COMMIT = "b" * 40
+
+
 def _record(path, **over):
-    rec = {"passed": True, "snapshot_sha": SHA, "config": CFG}
+    rec = {"passed": True, "snapshot_sha": SHA, "commit": COMMIT, "config": CFG}
     rec.update(over)
     path.write_text(json.dumps(rec))
     return path
@@ -129,3 +132,35 @@ def test_the_cli_takes_the_jobs_sha_as_an_optional_fourth_argument(tmp_path):
     bad = subprocess.run([sys.executable, script, str(p), SHA, CFG, "d" * 64], capture_output=True, text=True)
     assert ok.returncode == 0, ok.stderr
     assert bad.returncode == 1 and "/jobs files changed" in bad.stderr
+
+
+def test_refused_when_the_pass_was_built_from_another_commit(tmp_path):
+    rec = _record(tmp_path / "p.json", commit="c" * 40)
+    reason = gate.refusal(rec, SHA, CFG, None, COMMIT)
+    assert reason and "commit" in reason
+
+
+def test_refused_when_the_record_has_no_commit(tmp_path):
+    rec = _record(tmp_path / "p.json", commit=None)
+    assert gate.refusal(rec, SHA, CFG, None, COMMIT) is not None
+
+
+def test_refused_when_the_code_repo_commit_cannot_be_read(tmp_path):
+    rec = _record(tmp_path / "p.json")
+    reason = gate.refusal(rec, SHA, CFG, None, "")
+    assert reason and "could not be read" in reason
+
+
+def test_accepted_with_a_matching_commit(tmp_path):
+    rec = _record(tmp_path / "p.json")
+    assert gate.refusal(rec, SHA, CFG, None, COMMIT) is None
+
+
+def test_cli_takes_the_commit_as_a_fifth_argument(tmp_path):
+    jobs = snap.jobs_sha(HF_JOBS)
+    rec = _record(tmp_path / "p.json", jobs_sha=jobs)
+    script = str(HF_JOBS / "preflight_gate.py")
+    ok = subprocess.run([sys.executable, script, str(rec), SHA, CFG, jobs, COMMIT], capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+    bad = subprocess.run([sys.executable, script, str(rec), SHA, CFG, jobs, "c" * 40], capture_output=True, text=True)
+    assert bad.returncode == 1 and "commit" in bad.stderr

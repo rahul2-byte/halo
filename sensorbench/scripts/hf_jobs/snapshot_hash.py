@@ -7,7 +7,7 @@ the hash (with the laptop's hf_jobs dir) to snapshot.sha256; the CPU preflight a
 job and must get the value the preflight passed.
 
 Files the hub or the download adds on their own are not part of the code: the download's .cache/ folder, the dataset repo's
-top-level README.md and .gitattributes, and snapshot.sha256 itself. Stdlib only.
+top-level README.md and .gitattributes, and snapshot.sha256 and snapshot.commit themselves. Stdlib only.
 
 Usage:
   snapshot_hash.py <snapshot dir> [--jobs <jobs dir>] [--expect <sha>]   prints the hash; with --expect, exits 1 unless equal
@@ -19,7 +19,7 @@ import hashlib
 import pathlib
 import sys
 
-IGNORED_TOP = {".cache", "README.md", ".gitattributes", "snapshot.sha256"}
+IGNORED_TOP = {".cache", "README.md", ".gitattributes", "snapshot.sha256", "snapshot.commit"}
 # The /jobs files the trainer and the CPU preflight run (they are sourced, executed or parsed inside the job). The
 # test test_snapshot_hash.py pins this list against every /jobs/<file> those scripts reference.
 JOB_MOUNT_FILES = (

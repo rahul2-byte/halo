@@ -49,10 +49,12 @@ d=json.load(sys.stdin); d=d[0] if isinstance(d,list) else d
 s=d.get("status",{}); print((s.get("stage") if isinstance(s,dict) else s) or "UNKNOWN")' 2>/dev/null || echo ERR
 }
 job_terminal() { case "$1" in COMPLETED|ERROR|CANCELED|CANCELLED|DELETED|TIMEOUT|FAILED) return 0;; *) return 1;; esac; }
-# current_snapshot_sha: the code snapshot's hash as CODE_REPO holds it now (snapshot.sha256, written by push_code.sh).
+# current_snapshot_file <name>: one file of the code snapshot as CODE_REPO holds it now (written by push_code.sh).
 # Prints nothing when it cannot be read; the caller's gate then refuses.
-current_snapshot_sha() {
+current_snapshot_file() {
   local d; d="$(mktemp -d)"
-  if hf download "$CODE_REPO" snapshot.sha256 --repo-type dataset --local-dir "$d" >/dev/null 2>&1; then tr -d '\n' < "$d/snapshot.sha256"; fi
+  if hf download "$CODE_REPO" "$1" --repo-type dataset --local-dir "$d" >/dev/null 2>&1; then tr -d '\n' < "$d/$1"; fi
   rm -rf "$d"
 }
+current_snapshot_sha() { current_snapshot_file snapshot.sha256; }
+current_snapshot_commit() { current_snapshot_file snapshot.commit; }

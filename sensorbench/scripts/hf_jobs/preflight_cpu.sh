@@ -62,10 +62,12 @@ case "$LINE" in
     SHA="$(printf '%s\n' "$LINE" | sed -n 's/.*snapshot_sha=\([0-9a-f]\{64\}\).*/\1/p')"
     JSHA="$(printf '%s\n' "$LINE" | sed -n 's/.* jobs_sha=\([0-9a-f]\{64\}\).*/\1/p')"
     [ -n "$JSHA" ] || { echo "PREFLIGHT PASS line has no jobs_sha: refusing to write a pass" >&2; exit 1; }
-    python3 - "$PASS_FILE" "$SHA" "$JSHA" "$CFG" "$JID" "$IMAGE_PF" <<'PYEOF'
+    CSHA="$(printf '%s\n' "$LINE" | sed -n 's/.* commit=\([0-9a-f]\{40\}\).*/\1/p')"
+    [ -n "$CSHA" ] || { echo "PREFLIGHT PASS line has no commit: refusing to write a pass" >&2; exit 1; }
+    python3 - "$PASS_FILE" "$SHA" "$JSHA" "$CFG" "$JID" "$IMAGE_PF" "$CSHA" <<'PYEOF'
 import datetime, json, sys
-path, sha, jsha, cfg, jid, image = sys.argv[1:]
-record = {"passed": True, "snapshot_sha": sha, "jobs_sha": jsha, "config": cfg, "job_id": jid, "image": image,
+path, sha, jsha, cfg, jid, image, csha = sys.argv[1:]
+record = {"passed": True, "snapshot_sha": sha, "commit": csha, "jobs_sha": jsha, "config": cfg, "job_id": jid, "image": image,
           "finished_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 json.dump(record, open(path, "w"), indent=1)
 PYEOF

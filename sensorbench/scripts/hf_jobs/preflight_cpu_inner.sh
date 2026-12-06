@@ -10,4 +10,4 @@ export EXPECT_SNAPSHOT_SHA="$(cat /workspace/sb/snapshot.sha256)"
 # No vLLM in this job: config_check parses the rollout URL and never calls it, so a placeholder host stands in.
 . /jobs/pre_gpu.sh "$CFG" "http://preflight-vllm:8000"
 
-echo "PREFLIGHT PASS snapshot_sha=$EXPECT_SNAPSHOT_SHA jobs_sha=$(python3 /jobs/snapshot_hash.py --jobs-only /jobs) config=$CFG"
+echo "PREFLIGHT PASS snapshot_sha=$EXPECT_SNAPSHOT_SHA jobs_sha=$(python3 /jobs/snapshot_hash.py --jobs-only /jobs) config=$CFG commit=$(cat /workspace/sb/snapshot.commit)"

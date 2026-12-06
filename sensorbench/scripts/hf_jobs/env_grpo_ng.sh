@@ -157,6 +157,7 @@ VLLM_FALLBACK_FLAVORS="${VLLM_FALLBACK_FLAVORS:-}"
 # The code the trainer will run: the snapshot now on CODE_REPO, and the /jobs files this laptop mounts. The trainer checks
 # both against the preflight's pass before any GPU work (pre_gpu.sh); the gate below checks the pass against them too.
 SNAP_SHA="$(current_snapshot_sha || true)"
+COMMIT_SHA="$(current_snapshot_commit || true)"
 JOBS_SHA="$(python3 "$HERE/snapshot_hash.py" --jobs-only "$HERE")"
 build_train_cmd() { # the trainer's run command; VLLM_JOB_ID is set when the vLLM job is already up (vllm-first order)
 TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVOR" --timeout "${TRAINER_MIN}m"
@@ -186,7 +187,7 @@ spend_guard_check "$GUARD_COST"
 if [ "${SB_SKIP_PREFLIGHT:-0}" = 1 ]; then
   echo "WARNING: SB_SKIP_PREFLIGHT=1: launching without a CPU preflight pass for the current snapshot ($(date -u +%FT%TZ))." | tee -a "$RUNS/${TAG}_launch.log" >&2
 else
-  python3 "$HERE/preflight_gate.py" "$RUNS/preflight_pass.json" "$SNAP_SHA" "$CFG" "$JOBS_SHA" || {
+  python3 "$HERE/preflight_gate.py" "$RUNS/preflight_pass.json" "$SNAP_SHA" "$CFG" "$JOBS_SHA" "$COMMIT_SHA" || {
     echo "REFUSED: nothing launched. Run preflight_cpu.sh for this snapshot and config first (SB_SKIP_PREFLIGHT=1 overrides, documented)." >&2; exit 1; }
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then

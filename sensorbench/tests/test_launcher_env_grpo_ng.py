@@ -30,6 +30,7 @@ if argv[:1] == ["download"]:  # the snapshot hash read by the preflight gate; no
     target = pathlib.Path(argv[argv.index("--local-dir") + 1])
     target.mkdir(parents=True, exist_ok=True)
     (target / "snapshot.sha256").write_text(os.environ.get("STUB_SNAPSHOT_SHA", ""))
+    (target / "snapshot.commit").write_text(os.environ.get("STUB_SNAPSHOT_COMMIT", ""))
     sys.exit(0)
 with open(d / "calls.jsonl", "a") as f:
     f.write(json.dumps(argv) + "\\n")
@@ -92,6 +93,7 @@ else:
 
 SLEEP_STUB = "#!/bin/sh\nexit 0\n"
 SNAPSHOT = "a" * 64  # the code snapshot CODE_REPO holds in these tests
+COMMIT = "b" * 40   # the git commit that snapshot was built from
 
 
 @pytest.fixture
@@ -115,9 +117,10 @@ JOBS_SHA = subprocess.run([sys.executable, str(ROOT / "sensorbench/scripts/hf_jo
                            str(ROOT / "sensorbench/scripts/hf_jobs")], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def write_pass(runs, sha, config):
+def write_pass(runs, sha, config, commit=COMMIT):
     (runs / "preflight_pass.json").write_text(json.dumps(
-        {"passed": True, "snapshot_sha": sha, "jobs_sha": JOBS_SHA, "config": config, "job_id": "0" * 24, "image": "x"}))
+        {"passed": True, "snapshot_sha": sha, "commit": commit, "jobs_sha": JOBS_SHA, "config": config,
+         "job_id": "0" * 24, "image": "x"}))
 
 
 def base_env(d, **extra):
@@ -133,6 +136,7 @@ def base_env(d, **extra):
         "SPEND_GUARD_SERVICES": str(d["tmp"] / "no_services.json"),
         "SPEND_GUARD_OFFLINE": "1",
         "STUB_SNAPSHOT_SHA": SNAPSHOT,
+        "STUB_SNAPSHOT_COMMIT": COMMIT,
     }
     env.update({k: str(v) for k, v in extra.items()})
     return env
@@ -505,3 +509,13 @@ def test_an_id_less_run_is_found_by_name_and_cancelled_before_anything_else(env_
     assert f"POSSIBLE ORPHAN: cancelling {orphan}" in r.stderr, r.stderr
     assert orphan in cancelled_ids(env_dir)
     assert len(cancelled_ids(env_dir)) == 2  # the orphan and the vLLM job the launcher already started
+
+
+def test_launch_refused_when_the_pass_names_another_commit(env_dir):
+    # The pass binds the GPU run to the git commit the snapshot was built from, not only to the snapshot hash.
+    rec = json.loads((env_dir["runs"] / "preflight_pass.json").read_text())
+    rec["commit"] = "c" * 40
+    (env_dir["runs"] / "preflight_pass.json").write_text(json.dumps(rec))
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    assert r.returncode != 0, r.stdout
+    assert "commit" in (r.stdout + r.stderr) and "REFUSED" in (r.stdout + r.stderr), r.stdout + r.stderr

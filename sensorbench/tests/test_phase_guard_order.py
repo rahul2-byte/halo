@@ -66,7 +66,8 @@ def test_the_overlay_carries_the_micro_batch_helper_and_the_tests_ship():
     push = (HF_JOBS / "push_code.sh").read_text()
     assert "halo/diagnostics/micro_batch_shape.py" in push
     assert "halo/diagnostics/diagnostic_guard.py" in push
-    assert 'cp -r tests/. "$STAGE/tests/"' in push
+    assert 'git archive "$COMMIT" -- "${PATHS[@]}"' in push  # the snapshot is a commit's tree, not the working tree
+    assert re.search(r"^\s+tests docker/vllm ", push, re.M), "tests/ must be in the snapshot's SHIP list"
 
 
 def test_no_guard_file_imports_a_tree_the_snapshot_does_not_ship():
