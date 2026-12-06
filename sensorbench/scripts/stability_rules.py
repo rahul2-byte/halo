@@ -49,6 +49,11 @@ C1_BASELINE = {"entropy": 0.1471, "objective": 0.8854, "gen_tokens": 1560.3}
 METRIC_RE = re.compile(r"PHASE step=(\d+)|(\{'loss': [^}]*\})")
 CKPT_RE = re.compile(r"checkpoint-(\d+)/")
 PUSH_RE = re.compile(r"(?i)(pushed|pushing) .*(hub|checkpoint)|commit_url")
+ROOT = Path(__file__).resolve().parents[2]
+# The PPO clip's denominator is the sampler's logps (loss_forward_weights.py): the shipped source must still say so.
+PPO_SOURCE = ROOT / "halo/trainers/grpo/environmental/loss/loss_forward_weights.py"
+PPO_DENOMINATOR_RE = re.compile(
+    r"seam\[PPO_OLD_LOGPS_KEY\]\s*=\s*torch\.where\(\s*corrected\s*,\s*sampling_logps\s*,\s*logps\s*\)")
 
 
 # ---------------------------------------------------------------- config (before any paid launch)
@@ -67,15 +72,30 @@ def _is_off(v):
     return v is None or (isinstance(v, str) and v.strip().lower() in ("", "null", "none", "off", "false"))
 
 
-def check_config(cfg: dict) -> list[str]:
+def ppo_clip_binds(cfg: dict, source: Path = PPO_SOURCE) -> bool:
+    """True when the PPO clip is a real trust region: the loss-forward weight is on, epsilon_high and delta are set, and
+    the shipped loss_forward_weights.py takes the sampler's logps as the clip denominator (a textual check of that line)."""
+    if not _is_true(cfg.get("loss_forward_importance_weights")):
+        return False
+    if _num(cfg.get("epsilon_high")) is None or _num(cfg.get("delta")) is None:
+        return False
+    try:
+        return PPO_DENOMINATOR_RE.search(source.read_text(encoding="utf-8")) is not None
+    except OSError:
+        return False
+
+
+def check_config(cfg: dict, source: Path = PPO_SOURCE) -> list[str]:
     """Reasons this GRPO config must not launch. An empty list means it may launch."""
     out = []
     beta = _num(cfg.get("beta"))
     if beta is None:
         out.append("beta is missing: no KL trust region can be checked")
-    elif beta == 0:
+    elif beta == 0 and not ppo_clip_binds(cfg, source):
         if _is_true(cfg.get("loss_forward_importance_weights")):
-            out.append("no trust region: beta 0 with loss_forward_importance_weights true (the IS weight is unclamped)")
+            out.append("no trust region: beta 0 with loss_forward_importance_weights true (the IS weight is unclamped) "
+                       "and no PPO clip against the sampler logps (needs epsilon_high, delta and the "
+                       "loss_forward_weights.py denominator fix)")
         if not any(cfg.get(k) not in (None, "") and not _is_off(cfg.get(k)) for k in LOWER_IS_CLAMP_KEYS):
             out.append(f"no trust region: beta 0 and no lower importance-weight clamp ({' or '.join(LOWER_IS_CLAMP_KEYS)})")
     lr = _num(cfg.get("learning_rate"))

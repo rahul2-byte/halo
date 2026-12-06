@@ -16,7 +16,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]  # halo-private
 LAUNCHER = ROOT / "sensorbench/scripts/hf_jobs/env_grpo_ng.sh"
-SMOKE = "examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-smoke.yaml"
+# The smoke config with the stability gate's fields made compliant (see the fixture's header); the gate refuses the raw smoke.
+SMOKE = "sensorbench/tests/fixtures/grpo_gate_compliant_smoke.yaml"
 
 UVX_STUB = '''#!{python}
 import json, os, sys, pathlib

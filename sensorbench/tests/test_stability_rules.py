@@ -22,6 +22,8 @@ WHITE_RUNS = ROOT.parent / "runs"
 C1_LOG = WHITE_RUNS / "q35_rl_c1_trainer.log"
 C2_LOG = WHITE_RUNS / "q35_rl_c2_trainer.log"
 C2_YAML = ROOT / "examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-rl-c2.yaml"
+C2B_YAML = ROOT / "examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-rl-c2b.yaml"
+PPO_LINE = "seam[PPO_OLD_LOGPS_KEY] = torch.where(corrected, sampling_logps, logps)"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(TESTS))
 
@@ -159,6 +161,25 @@ def test_c2_yaml_is_refused_with_the_real_reasons():
     assert any("no trust region" in r for r in reasons)
     assert any("learning_rate 5e-05" in r for r in reasons)
     assert any("save_steps 10" in r for r in reasons)
+
+
+def test_c2b_yaml_passes_the_gate_through_the_ppo_clip():
+    assert sr.check_config(sr.parse_flat_yaml(C2B_YAML)) == []
+
+
+def test_ppo_clip_is_a_trust_region_only_with_both_knobs_and_the_source_fix(tmp_path):
+    real = (ROOT / "halo/trainers/grpo/environmental/loss/loss_forward_weights.py").read_text(encoding="utf-8")
+    assert PPO_LINE in real, "the shipped source no longer takes the sampler logps as the clip denominator"
+    unfixed = tmp_path / "loss_forward_weights.py"
+    unfixed.write_text(real.replace(PPO_LINE, "seam[PPO_OLD_LOGPS_KEY] = logps"), encoding="utf-8")
+    ppo = dict(beta=0.0, loss_forward_importance_weights=True, epsilon_high=0.28, delta=3.0, isr_geo_band_min=None)
+    assert sr.check_config(good_cfg(**ppo)) == []
+    assert any("no trust region" in r for r in sr.check_config(good_cfg(**ppo), source=unfixed))
+    assert any("no trust region" in r for r in sr.check_config(good_cfg(**{**ppo, "delta": None})))
+    assert any("no trust region" in r for r in sr.check_config(good_cfg(**{**ppo, "epsilon_high": None})))
+    assert any("no trust region" in r for r in
+               sr.check_config(good_cfg(**{**ppo, "loss_forward_importance_weights": False})))
+    assert sr.check_config(good_cfg(beta=0.01, loss_forward_importance_weights=True)) == []
 
 
 def make_repo(tmp_path, cfg_text):
