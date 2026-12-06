@@ -130,12 +130,17 @@ set_vllm "$VLLM_FLAVOR"
 if [ "$TRAINER_FLAVOR" != "$VLLM_FLAVOR" ]; then LAUNCH_ORDER="${LAUNCH_ORDER:-trainer-first}"; else LAUNCH_ORDER="${LAUNCH_ORDER:-vllm-first}"; fi
 # No fallback unless the caller names flavors here (only tried after a group-location refusal, trainer-first).
 VLLM_FALLBACK_FLAVORS="${VLLM_FALLBACK_FLAVORS:-}"
+# The code the trainer will run: the snapshot now on CODE_REPO, and the /jobs files this laptop mounts. The trainer checks
+# both against the preflight's pass before any GPU work (pre_gpu.sh); the gate below checks the pass against them too.
+SNAP_SHA="$(current_snapshot_sha || true)"
+JOBS_SHA="$(python3 "$HERE/snapshot_hash.py" --jobs-only "$HERE")"
 TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVOR" --timeout "${TRAINER_MIN}m"
   --network-group "$GROUP" --network-alias trainer --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
   -e SERVED_MODEL="$MODEL" -e VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}"
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -e HALO_TORCH_GATED_BACKWARD="${HALO_TORCH_GATED_BACKWARD:-0}" -e HALO_WEIGHT_SYNC_PARITY_PROBE="${PARITY_PROBE:-warn}"
+  -e EXPECT_SNAPSHOT_SHA="$SNAP_SHA"
   -v "$HERE:/jobs:ro" "$TRAINER_IMAGE" --
   bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "${EXTRA[@]}" "$@")
 
@@ -152,8 +157,7 @@ spend_guard_check "$GUARD_COST"
 if [ "${SB_SKIP_PREFLIGHT:-0}" = 1 ]; then
   echo "WARNING: SB_SKIP_PREFLIGHT=1: launching without a CPU preflight pass for the current snapshot ($(date -u +%FT%TZ))." | tee -a "$RUNS/${TAG}_launch.log" >&2
 else
-  SNAP_SHA="$(current_snapshot_sha || true)"
-  python3 "$HERE/preflight_gate.py" "$RUNS/preflight_pass.json" "$SNAP_SHA" "$CFG" || {
+  python3 "$HERE/preflight_gate.py" "$RUNS/preflight_pass.json" "$SNAP_SHA" "$CFG" "$JOBS_SHA" || {
     echo "REFUSED: nothing launched. Run preflight_cpu.sh for this snapshot and config first (SB_SKIP_PREFLIGHT=1 overrides, documented)." >&2; exit 1; }
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then

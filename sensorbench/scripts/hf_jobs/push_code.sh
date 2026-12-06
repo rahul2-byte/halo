@@ -37,7 +37,7 @@ mkdir -p "$STAGE/docker" && cp -r docker/vllm "$STAGE/docker/" && cp docker/engi
 find "$STAGE" \( -name __pycache__ -o -name .pytest_cache -o -name data -o -name checkpoints -o -name .git -o -name '.env*' \) -prune -exec rm -rf {} +
 # The snapshot's hash (snapshot_hash.py): the CPU preflight recomputes it over its download and must match, and the GPU
 # launcher refuses a pass for any other hash. Written after hashing, so the file itself is not in the hash.
-SNAP_SHA="$(python3 "$HERE/snapshot_hash.py" "$STAGE")"
+SNAP_SHA="$(python3 "$HERE/snapshot_hash.py" "$STAGE" --jobs "$HERE")"   # + the /jobs files the job mounts from this dir
 echo "$SNAP_SHA" > "$STAGE/snapshot.sha256"
 echo "snapshot_sha=$SNAP_SHA"
 hf repos create "$CODE_REPO" --repo-type dataset --private --exist-ok >/dev/null

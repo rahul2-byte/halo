@@ -4,6 +4,10 @@
 # Set -e and the job's env apply: a failing step stops the job before any GPU work.
 CFG="${1:?config}"; SERVER_URL="${2:?rollout_server_url}"; shift 2
 DATA=/workspace/data/sensorbench
+# First step, before any download or GPU work: the snapshot this job downloaded (/workspace/sb) and the /jobs files it
+# mounted must hash to the value the CPU preflight passed (EXPECT_SNAPSHOT_SHA, set by env_grpo_ng.sh from the pass record).
+python3 /jobs/snapshot_hash.py /workspace/sb --jobs /jobs --expect "${EXPECT_SNAPSHOT_SHA:?set by the launcher from the preflight pass}" >/dev/null
+echo "snapshot and /jobs files match the preflight pass"
 
 mkdir -p "$DATA"
 hf download "${DATA_REPO:?}" --repo-type dataset --local-dir "$DATA" >/dev/null

@@ -408,7 +408,9 @@ if HALO_AVAILABLE:
 
         @contextmanager
         def _episode_binding(self, trajectory):
-            trajectory.info["sb_t0"] = time.time()  # episode wall clock, for the EPISODE_TIMING line
+            # Once per episode: this binding is entered again for every tool batch and for grading, and the EPISODE_TIMING
+            # wall clock must run from the episode's first entry.
+            trajectory.info.setdefault("sb_t0", time.time())
             trajectory.info["sb_network"] = getattr(self.sandbox, "network_mode", "unknown")
             with super()._episode_binding(trajectory):
                 token = _ACTIVE_SESSION.set(self._session_for(trajectory))

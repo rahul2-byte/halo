@@ -102,3 +102,30 @@ def test_a_nested_readme_is_code_and_counts(tmp_path):
 @pytest.mark.parametrize("name", ["preflight_cpu.sh", "preflight_cpu_inner.sh", "pre_gpu.sh", "snapshot_hash.py"])
 def test_the_preflight_files_exist(name):
     assert (HF_JOBS / name).is_file()
+
+
+JOBS = "c" * 64
+
+
+def test_refused_when_the_jobs_files_changed_since_the_preflight(tmp_path):
+    p = _record(tmp_path / "p.json", jobs_sha=JOBS)
+    reason = gate.refusal(p, SHA, CFG, "d" * 64)
+    assert reason is not None and "/jobs files changed" in reason and "re-run preflight_cpu.sh" in reason
+
+
+def test_accepted_when_the_jobs_files_match_the_pass(tmp_path):
+    assert gate.refusal(_record(tmp_path / "p.json", jobs_sha=JOBS), SHA, CFG, JOBS) is None
+
+
+def test_a_pass_without_a_jobs_sha_is_refused_when_the_jobs_are_checked(tmp_path):
+    # Records written before the /jobs hash existed carry no jobs_sha: they cannot prove the mounted files.
+    assert gate.refusal(_record(tmp_path / "p.json"), SHA, CFG, JOBS) is not None
+
+
+def test_the_cli_takes_the_jobs_sha_as_an_optional_fourth_argument(tmp_path):
+    p = _record(tmp_path / "p.json", jobs_sha=JOBS)
+    script = str(HF_JOBS / "preflight_gate.py")
+    ok = subprocess.run([sys.executable, script, str(p), SHA, CFG, JOBS], capture_output=True, text=True)
+    bad = subprocess.run([sys.executable, script, str(p), SHA, CFG, "d" * 64], capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+    assert bad.returncode == 1 and "/jobs files changed" in bad.stderr

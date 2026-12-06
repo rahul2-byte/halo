@@ -103,9 +103,13 @@ def env_dir(tmp_path):
     return {"bin": bin_dir, "state": state, "runs": runs, "tmp": tmp_path}
 
 
+JOBS_SHA = subprocess.run([sys.executable, str(ROOT / "sensorbench/scripts/hf_jobs/snapshot_hash.py"), "--jobs-only",
+                           str(ROOT / "sensorbench/scripts/hf_jobs")], capture_output=True, text=True, check=True).stdout.strip()
+
+
 def write_pass(runs, sha, config):
     (runs / "preflight_pass.json").write_text(json.dumps(
-        {"passed": True, "snapshot_sha": sha, "config": config, "job_id": "0" * 24, "image": "x"}))
+        {"passed": True, "snapshot_sha": sha, "jobs_sha": JOBS_SHA, "config": config, "job_id": "0" * 24, "image": "x"}))
 
 
 def base_env(d, **extra):
@@ -153,7 +157,7 @@ def write_variant(d, name, old, new):
 
 
 def test_scripts_pass_bash_syntax():
-    for rel in ("env_grpo_ng.sh", "env_grpo_ng_trainer.sh", "config_check.sh", "common.sh", "job_watch.sh"):
+    for rel in ("env_grpo_ng.sh", "env_grpo_ng_trainer.sh", "config_check.sh", "common.sh", "job_watch.sh", "pre_gpu.sh", "preflight_cpu.sh", "preflight_cpu_inner.sh", "push_code.sh"):
         r = subprocess.run(["/bin/bash", "-n", str(ROOT / "sensorbench/scripts/hf_jobs" / rel)],
                            capture_output=True, text=True)
         assert r.returncode == 0, f"{rel}: {r.stderr}"
@@ -394,3 +398,21 @@ def test_cancel_never_verified_exits_nonzero_and_says_unverified(env_dir):
     assert r.returncode == 4, r.stdout + r.stderr
     assert sum(1 for c in calls(env_dir) if c[:2] == ["jobs", "cancel"] and c[2] == tid) == 3
     assert f"UNVERIFIED CANCEL: job {tid}" in r.stderr, r.stderr
+
+
+def test_dry_run_binds_the_trainer_to_the_preflighted_snapshot(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    assert r.returncode == 0, r.stderr
+    assert f"EXPECT_SNAPSHOT_SHA={SNAPSHOT}" in r.stdout, r.stdout
+
+
+def test_a_jobs_file_edited_after_the_preflight_refuses_the_launch(env_dir):
+    # The pass record names the jobs hash of the preflight; a laptop edit to a mounted file makes it stale.
+    write_pass(env_dir["runs"], SNAPSHOT, SMOKE)
+    rec = json.loads((env_dir["runs"] / "preflight_pass.json").read_text())
+    rec["jobs_sha"] = "e" * 64
+    (env_dir["runs"] / "preflight_pass.json").write_text(json.dumps(rec))
+    r = run_launcher(env_dir, [SMOKE], timeout=60)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "/jobs files changed since the preflight" in r.stderr
+    assert calls(env_dir) == []

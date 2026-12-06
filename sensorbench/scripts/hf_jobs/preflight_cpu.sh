@@ -59,14 +59,16 @@ case "$LINE" in
   "PREFLIGHT PASS snapshot_sha="*)
     if [ "$stage" != COMPLETED ]; then echo "PASS line but the job is $stage: not a pass" >&2; exit 1; fi
     SHA="$(printf '%s\n' "$LINE" | sed -n 's/.*snapshot_sha=\([0-9a-f]\{64\}\).*/\1/p')"
-    python3 - "$PASS_FILE" "$SHA" "$CFG" "$JID" "$IMAGE_PF" <<'PYEOF'
+    JSHA="$(printf '%s\n' "$LINE" | sed -n 's/.* jobs_sha=\([0-9a-f]\{64\}\).*/\1/p')"
+    [ -n "$JSHA" ] || { echo "PREFLIGHT PASS line has no jobs_sha: refusing to write a pass" >&2; exit 1; }
+    python3 - "$PASS_FILE" "$SHA" "$JSHA" "$CFG" "$JID" "$IMAGE_PF" <<'PYEOF'
 import datetime, json, sys
-path, sha, cfg, jid, image = sys.argv[1:]
-record = {"passed": True, "snapshot_sha": sha, "config": cfg, "job_id": jid, "image": image,
+path, sha, jsha, cfg, jid, image = sys.argv[1:]
+record = {"passed": True, "snapshot_sha": sha, "jobs_sha": jsha, "config": cfg, "job_id": jid, "image": image,
           "finished_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 json.dump(record, open(path, "w"), indent=1)
 PYEOF
-    echo "PREFLIGHT PASS for snapshot ${SHA:0:12}: wrote $PASS_FILE"
+    echo "PREFLIGHT PASS for snapshot ${SHA:0:12} (jobs ${JSHA:0:12}): wrote $PASS_FILE"
     ;;
   *)
     echo "PREFLIGHT did not pass (last line: ${LINE:-none}). See $RUNS/preflight_cpu.log" >&2

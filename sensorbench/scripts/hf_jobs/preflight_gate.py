@@ -2,7 +2,9 @@
 """The GPU launch gate: a launch needs a CPU preflight pass for the code snapshot it would run, for the same config.
 
 The pass record (runs/preflight_pass.json, written by preflight_cpu.sh) carries {"passed": true, "snapshot_sha", "config"}.
-Usage: preflight_gate.py <pass record> <current snapshot sha> <config>   (exit 0 on a pass, 1 with the reason otherwise)
+Usage: preflight_gate.py <pass record> <current snapshot sha> <config> [<current jobs sha>]
+       (exit 0 on a pass, 1 with the reason otherwise). With the jobs sha, a /jobs file edited on the laptop since the
+       preflight is refused here, before a GPU is booked; the GPU job checks the same thing again.
 Stdlib only, so the launcher runs it on the laptop without any install.
 """
 
@@ -14,7 +16,7 @@ import sys
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def refusal(pass_file: pathlib.Path, snapshot_sha: str, config: str) -> str | None:
+def refusal(pass_file: pathlib.Path, snapshot_sha: str, config: str, jobs_sha: str | None = None) -> str | None:
     """None when the record passes for this snapshot and config; otherwise the reason to refuse."""
     if not SHA_RE.fullmatch(snapshot_sha):
         return "the current snapshot's hash could not be read from the code repo"
@@ -33,12 +35,18 @@ def refusal(pass_file: pathlib.Path, snapshot_sha: str, config: str) -> str | No
         )
     if record.get("config") != config:
         return f"the preflight passed config {record.get('config')}, this launch uses {config}"
+    if jobs_sha is not None and record.get("jobs_sha") != jobs_sha:
+        return (
+            f"the /jobs files changed since the preflight (passed jobs {record.get('jobs_sha')}, the laptop has {jobs_sha}): "
+            "re-run preflight_cpu.sh"
+        )
     return None
 
 
 def main(argv: list[str]) -> int:
     pass_file, snapshot_sha, config = pathlib.Path(argv[1]), argv[2], argv[3]
-    reason = refusal(pass_file, snapshot_sha, config)
+    jobs_sha = argv[4] if len(argv) > 4 else None
+    reason = refusal(pass_file, snapshot_sha, config, jobs_sha)
     if reason:
         print(reason, file=sys.stderr)
         return 1
