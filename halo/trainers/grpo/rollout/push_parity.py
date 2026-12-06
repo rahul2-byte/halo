@@ -24,6 +24,14 @@ logger = logging.getLogger(__name__)
 # on Qwen3.5-35B-A3B), and the bound grows with it.
 _FP8_BLOCK_GAP_GROWTH = 1.5
 PARITY_MAX_MEAN_GAP_NATS: dict[RolloutWeightPrecision, float] = {"bf16": 1.0, "fp8_block": 1.0 * _FP8_BLOCK_GAP_GROWTH}
+PARITY_PROBE_INTERVAL_STEPS = 3
+# Logged per probed step on every rank: the mean gap per position on rank 0's comparison.
+PARITY_GAP_KEY = "weight_sync/parity_gap_nats"
+
+
+def is_parity_probe_step(global_step: int) -> bool:
+    """Step 0 and every ``PARITY_PROBE_INTERVAL_STEPS``th global step, so a resumed run probes on the same schedule."""
+    return global_step % PARITY_PROBE_INTERVAL_STEPS == 0
 
 
 def _scoring_client(client):
@@ -48,7 +56,8 @@ def _trainer_logps(trainer, token_ids: list[int]) -> list[float]:
 
 def _compare_on_rank0(
     client, token_ids: list[int], trainer_logps: list[float], mode: str, precision: RolloutWeightPrecision
-) -> None:
+) -> float:
+    """Returns the mean gap per position; raises under ``mode == "raise"`` past the bound, else warns."""
     engine_logps = _scoring_client(client).score_completion_logprobs(token_ids[:1], token_ids[1:])
     gaps = [abs(a - b) for a, b in zip(trainer_logps, engine_logps, strict=True)]
     mean_gap = sum(gaps) / len(gaps) if all(map(math.isfinite, gaps)) else math.inf
@@ -67,8 +76,9 @@ def _compare_on_rank0(
         if mode == "raise":
             raise ValueError(message)
         logger.warning(message)
-        return
+        return mean_gap
     logger.info(f"Weight-sync parity probe: the engine's log-probs sit {mean_gap:.3f} nats from the trainer's")
+    return mean_gap
 
 
 def _run_on_rank0_or_warn(step: Callable[[], None], mode: str) -> bool:
@@ -86,17 +96,21 @@ def _run_on_rank0_or_warn(step: Callable[[], None], mode: str) -> bool:
 
 
 def verify_first_push_parity(trainer, client) -> None:
-    """COLLECTIVE, after each push; acts on the trainer's first only. ``client`` is the main process's sender, ``None``
-    elsewhere. Warns on rank 0 when the engine's log-probs on a fixed row differ from the trainer's by more than the
-    bound, or when the engine cannot be probed, and raises on every rank instead under
-    ``HALO_WEIGHT_SYNC_PARITY_PROBE=raise``. Skipped, with a line on rank 0, under context parallelism, whose batches
-    shard the row."""
-    if trainer.first_push_verified:
+    """COLLECTIVE, after each push; probes once per global step that ``is_parity_probe_step`` admits. ``client`` is the
+    main process's sender, ``None`` elsewhere. Logs ``PARITY_GAP_KEY`` on every rank for each probed step that gets a
+    gap. Warns on rank 0 when the engine's log-probs on a fixed row differ from the trainer's by more than the bound, or
+    when the engine cannot be probed. Raises on every rank only at step 0 under ``HALO_WEIGHT_SYNC_PARITY_PROBE=raise``;
+    later steps log only, and the auto-stop watcher decides. Skipped, with a line on rank 0, under context parallelism,
+    whose batches shard the row."""
+    step = trainer.state.global_step
+    if not is_parity_probe_step(step) or trainer.last_parity_probe_step == step:
         return
-    trainer.first_push_verified = True
+    trainer.last_parity_probe_step = step
     mode = resolve_parity_probe_mode()
     if mode == "off":
         return
+    if step > 0 and mode == "raise":
+        mode = "warn"
     config = trainer.parallelism_config
     if config.is_cp_mode:
         if is_global_main_process():
@@ -109,6 +123,13 @@ def verify_first_push_parity(trainer, client) -> None:
     if window := broadcast_from_rank0(windows[0] if windows else None):
         token_ids = token_ids[: window - 1]
     trainer_logps = _trainer_logps(trainer, token_ids)
+    gaps: list[float] = []
     _run_on_rank0_or_warn(
-        lambda: _compare_on_rank0(client, token_ids, trainer_logps, mode, trainer._rollout_weight_precision), mode
+        lambda: gaps.append(
+            _compare_on_rank0(client, token_ids, trainer_logps, mode, trainer._rollout_weight_precision)
+        ),
+        mode,
     )
+    gap = broadcast_from_rank0(gaps[0] if gaps else None)
+    if gap is not None:
+        trainer._metrics["train"][PARITY_GAP_KEY].append(gap)

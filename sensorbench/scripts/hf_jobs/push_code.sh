@@ -19,6 +19,8 @@ HALO_OVERLAY=(
   halo/trainers/grpo/environmental/step_batch.py
   halo/trainers/grpo/environmental/loss/loss_forward_weights.py
   halo/trainers/grpo/phase_timing.py
+  halo/trainers/grpo/rollout/push_parity.py
+  halo/trainers/grpo/environmental/rollout_metrics.py
   halo/environments/rollouts/episode_loop.py
   halo/environments/episodes/messages.py
   halo/environments/episodes/truncation_causes.py

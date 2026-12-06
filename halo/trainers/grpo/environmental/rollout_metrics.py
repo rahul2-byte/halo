@@ -23,6 +23,11 @@ from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
 
+# A deadline's error is ``TimeoutError`` or ``DeadlineExpired`` (``describe_exception``). A straggler cancelled before it
+# returned leaves neither result nor error, which ``collect_rollouts`` reports as ``CANCELLED_EPISODE_ERROR``.
+TIMEOUT_ERROR_PREFIXES = ("TimeoutError", "DeadlineExpired")
+CANCELLED_EPISODE_ERROR = "Unknown error"
+
 
 def _episode_info_json(trajectory: Trajectory | None, key: str) -> str:
     """As sorted-key JSON; ``{}`` for an episode that kept none (a lost rollout, an unscored term)."""
@@ -41,6 +46,11 @@ def group_solve_counts(solved: Sequence[bool | None], group_size: int) -> tuple[
             all_fail += not any(verdicts)
             any_pass += any(verdicts)
     return groups, all_pass, all_fail, any_pass
+
+
+def is_timeout_or_cancel_error(error: str | None) -> bool:
+    """Whether a lost episode's error is a deadline's or a cancelled straggler's."""
+    return bool(error) and (error == CANCELLED_EPISODE_ERROR or error.startswith(TIMEOUT_ERROR_PREFIXES))
 
 
 class RolloutMetricsMixin:
@@ -139,6 +149,7 @@ class RolloutMetricsMixin:
         metrics.mean("episode/natural_termination_rate", float(bool(result.terminated_naturally)))
         metrics.mean("episode/truncation_rate", truncated)
         metrics.mean("episode/error_rate", float(bool(result.error)))
+        metrics.mean("episode/trunc_timeout", float(is_timeout_or_cancel_error(result.error)))
         for key, value in result.metrics.items():
             metrics.mean(key, value)
         components = [v for k, v in result.metrics.items() if k.startswith(REWARD_COMPONENT_PREFIX)]

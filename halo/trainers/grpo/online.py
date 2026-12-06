@@ -84,8 +84,8 @@ class DistributedOnlineGRPOTrainer(
     )
     # TRL's server-mode generation is vLLM-only, so the engine the weight-sync gate reads is fixed here.
     _rollout_backend = VLLM_BACKEND
-    # Whether the first weight push has been checked against the trainer's own log-probs (``verify_first_push_parity``).
-    first_push_verified: bool = False
+    # The global step last probed against the trainer's own log-probs (``verify_first_push_parity``).
+    last_parity_probe_step: int | None = None
     # MaxRL advantages; off unless ``_adopt_advantage_hooks`` reads ``use_maxrl``.
     _use_maxrl: bool = False
 

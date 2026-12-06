@@ -93,8 +93,8 @@ class AsyncRolloutMixin:
     # Whether the rollout components are up, held alike on every rank (a TP/ETP follower builds no manager, so the
     # manager cannot say): set by the init, cleared by the cleanup.
     _async_components_started: bool = False
-    # Whether the first weight push has been checked against the trainer's own log-probs (``verify_first_push_parity``).
-    first_push_verified: bool = False
+    # The global step last probed against the trainer's own log-probs (``verify_first_push_parity``).
+    last_parity_probe_step: int | None = None
     # Set by _install_adapter_sync when the policy is served as an adapter beside the frozen base.
     _adapter_versions: AdapterVersions | None = None
     _adapter_routes: AdapterRoutes | None = None
