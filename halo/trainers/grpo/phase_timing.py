@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from halo.callbacks.phase_timer_callback import MICRO_STEP_END, PhaseTimerCallback
+from halo.diagnostics.micro_batch_shape import micro_batch_shape
 from halo.diagnostics.phase_events import PhaseLines
 from halo.diagnostics.phase_timers import Phase, PhaseTimers
 from halo.runtime.ranks import is_global_main_process
@@ -39,26 +40,33 @@ class PhaseTimedMixin:
     def training_step(self, model, inputs, num_items_in_batch=None):
         """The span holds the generation round a window's first micro-step triggers, whose own spans nest in it, so
         what it reports is the backward and the rest of the step's body."""
-        if self._phase_timers.enabled:
-            self._record_micro_batch(inputs)
         with self._phase_timers.span(Phase.MICRO_STEP):
             loss = super().training_step(model, inputs, num_items_in_batch)
         self._phase_timers.checkpoint(MICRO_STEP_END)
         return loss
 
-    def _record_micro_batch(self, inputs) -> None:
+    def _prepare_inputs(self, generation_batch):
+        """Transformers' training step calls this on the dataloader's batch, which GRPO trainers hold as a list of rows
+        before any generation. Its result is the scored micro-batch, the one the MICRO line describes."""
+        prepared = super()._prepare_inputs(generation_batch)
+        # A training micro-batch only: eval rounds are not timed as steps. Packed micro-batches get their slot view
+        # from the packing mixin after this returns, so the batch here is the whole round, not the slot.
+        if self._phase_timers.enabled and self.model.training and not self._packs_microbatches:
+            self._record_micro_batch(prepared)
+        return prepared
+
+    def _record_micro_batch(self, batch) -> None:
         """One MICRO line per micro-batch: its rows, its real and trained tokens, and the padded width it runs at, so a
         micro-batch that pads to a long row shows as ``tokens`` far below ``width``. Reads the batch, so it syncs."""
         index = self._phase_timers.next_micro_batch()
-        prompt_ids, completion_ids = inputs["prompt_ids"], inputs["completion_ids"]
-        tokens = int(inputs["prompt_mask"].sum()) + int(inputs["completion_mask"].sum())
+        shape = micro_batch_shape(batch)
         self._phase_lines.micro_batch(
             self._phase_timers.current_step,
             index,
-            prompt_ids.size(0),
-            tokens,
-            int(inputs["tool_mask"].sum()),
-            prompt_ids.size(1) + completion_ids.size(1),
+            shape.rows,
+            shape.tokens,
+            shape.trained_tokens,
+            shape.width,
         )
 
     def _record_batch_shape(self, step: "StepRows") -> None:

@@ -37,6 +37,13 @@ cd /workspace
 # Runs before the config check, so the check and the trainer both import our code.
 # Manifest paths are repo-relative (halo/...): the image root is /workspace, the snapshot root is /workspace/sb.
 python3 /jobs/halo_overlay.py --manifest /workspace/sb/halo_overlay.tsv --image-root /workspace --source-root /workspace/sb
+# In-image guard, before any GPU work: the CPU tests of every overlaid Halo module, run on the overlaid code. Any failure
+# stops the job here (set -e). The shipped tests/ tree overlays the image's, so the tests and their conftest are ours.
+mkdir -p /workspace/tests && cp -r /workspace/sb/tests/. /workspace/tests/
+mapfile -t GUARD_TESTS < <(grep -v '^#' /jobs/halo_guard_tests.txt | grep -v '^$')
+echo "in-image guard: ${#GUARD_TESTS[@]} test files"
+timeout 300 python3 -m pytest -q -p no:cacheprovider "${GUARD_TESTS[@]}"
+echo "in-image guard passed"
 # The same parse and refusals the trainer applies, against the live job env (set -e: a failure stops here, before vLLM wait and training).
 # It re-downloads the data, so the lock-down below comes after it.
 python3 /jobs/config_check.py "$CFG" --rollout_server_url="$SERVER_URL" "$@"

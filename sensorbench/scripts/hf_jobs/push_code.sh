@@ -16,6 +16,7 @@ HALO_OVERLAY=(
   halo/callbacks/phase_timer_callback.py
   halo/diagnostics/phase_events.py
   halo/diagnostics/phase_timers.py
+  halo/diagnostics/micro_batch_shape.py
   halo/trainers/grpo/environmental/step_batch.py
   halo/trainers/grpo/phase_timing.py
   halo/environments/rollouts/episode_loop.py
@@ -26,6 +27,9 @@ for f in "${HALO_OVERLAY[@]}"; do
   base="$(git rev-parse --verify -q "v1.3.0:$f" || true)"; [ -n "$base" ] || base="-"
   printf '%s\t%s\n' "$f" "$base" >> "$STAGE/halo_overlay.tsv"
 done
+# The tests the in-image guard runs (env_grpo_ng_trainer.sh, list in halo_guard_tests.txt): the whole tests tree,
+# since its conftests import tests/common and tests/gpu/manifest.py.
+mkdir -p "$STAGE/tests" && cp -r tests/. "$STAGE/tests/"
 # Halo's vLLM-server build files (not in the trainer image): used by vllm_env.sh to build the rollout server in-job.
 mkdir -p "$STAGE/docker" && cp -r docker/vllm "$STAGE/docker/" && cp docker/engine_source_patch.py docker/nccl_pin.py "$STAGE/docker/" && cp uv.lock "$STAGE/"
 find "$STAGE" \( -name __pycache__ -o -name .pytest_cache -o -name data -o -name checkpoints -o -name .git -o -name '.env*' \) -prune -exec rm -rf {} +

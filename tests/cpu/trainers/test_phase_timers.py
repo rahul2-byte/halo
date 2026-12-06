@@ -377,3 +377,100 @@ def test_the_micro_batch_index_restarts_with_each_optimizer_step(clock):
     timers.finish_step()
     assert timers.current_step == 2
     assert timers.next_micro_batch() == 1
+
+
+class _MicroLines:
+    """Stands in for PhaseLines: records each MICRO line's fields."""
+
+    def __init__(self):
+        self.micro = []
+
+    def micro_batch(self, step, index, rows, tokens, trained_tokens, width):
+        self.micro.append((step, index, rows, tokens, trained_tokens, width))
+
+
+class _PreparingLoop(_Loop):
+    """The transformers step: it hands the dataloader's batch to ``_prepare_inputs``, which generates and scores it."""
+
+    _packs_microbatches = False
+
+    def __init__(self, prepared):
+        super().__init__()
+        self.prepared = prepared
+        self.seen = []
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        self.calls.append("training_step")
+        self._prepare_inputs(inputs)
+        return torch.tensor(1.0)
+
+    def _prepare_inputs(self, generation_batch):
+        self.seen.append(generation_batch)
+        return self.prepared
+
+
+class _TimedPreparing(PhaseTimedMixin, _PreparingLoop):
+    pass
+
+
+def _scored_micro_batch() -> dict:
+    """Two rows: 5 prompt and 4 completion attention tokens, 2 trained tokens, padded to 3 + 4."""
+    return {
+        "prompt_ids": torch.zeros(2, 3, dtype=torch.long),
+        "prompt_mask": torch.tensor([[1, 1, 0], [1, 1, 1]]),
+        "completion_ids": torch.zeros(2, 4, dtype=torch.long),
+        "completion_mask": torch.tensor([[1, 1, 1, 0], [1, 0, 0, 0]]),
+        "tool_mask": torch.tensor([[0, 1, 1, 0], [0, 0, 0, 0]]),
+    }
+
+
+def _preparing_trainer(prepared, *, enabled=True) -> _TimedPreparing:
+    trainer = _TimedPreparing(prepared)
+    trainer._log_phase_times = enabled
+    trainer._configure_phase_timers()
+    trainer._phase_lines = _MicroLines()
+    trainer._phase_timers.begin_run()
+    return trainer
+
+
+def test_the_micro_line_reads_the_scored_batch_when_the_step_is_handed_the_raw_row_list(clock):
+    """The environmental trainer's step receives the dataloader's list of rows; its scored batch is what the line counts."""
+    trainer = _preparing_trainer(_scored_micro_batch())
+    raw_rows = [{"prompt": "a"}, {"prompt": "b"}]
+    trainer.training_step(None, raw_rows)
+    assert trainer.seen == [raw_rows]
+    assert trainer._phase_lines.micro == [(trainer._phase_timers.current_step, 1, 2, 9, 2, 7)]
+
+
+def test_each_training_micro_batch_gets_its_own_index(clock):
+    trainer = _preparing_trainer(_scored_micro_batch())
+    trainer.training_step(None, [{"prompt": "a"}])
+    trainer.training_step(None, [{"prompt": "b"}])
+    assert [line[1] for line in trainer._phase_lines.micro] == [1, 2]
+
+
+def test_an_eval_batch_gets_no_micro_line_and_takes_no_index(clock):
+    trainer = _preparing_trainer(_scored_micro_batch())
+    trainer.model.training = False
+    trainer.training_step(None, [{"prompt": "a"}])
+    assert trainer._phase_lines.micro == []
+    assert trainer._phase_timers.next_micro_batch() == 1
+
+
+def test_packed_micro_batches_are_not_counted_from_the_round_batch(clock):
+    trainer = _preparing_trainer(_scored_micro_batch())
+    trainer._packs_microbatches = True
+    trainer.training_step(None, [{"prompt": "a"}])
+    assert trainer._phase_lines.micro == []
+
+
+def test_the_flag_off_never_reads_the_prepared_batch(clock):
+    trainer = _preparing_trainer(_scored_micro_batch(), enabled=False)
+    trainer.training_step(None, [{"prompt": "a"}])
+    assert trainer._phase_lines.micro == [] and trainer.seen
+
+
+def test_recording_a_raw_row_list_fails_loud(clock):
+    trainer = _preparing_trainer(_scored_micro_batch())
+    with pytest.raises(TypeError, match="scored micro-batch"):
+        trainer._record_micro_batch([{"prompt": "a"}])
