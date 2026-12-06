@@ -44,3 +44,15 @@ def test_the_overlay_carries_the_micro_batch_helper_and_the_tests_ship():
     push = (HF_JOBS / "push_code.sh").read_text()
     assert "halo/diagnostics/micro_batch_shape.py" in push
     assert 'cp -r tests/. "$STAGE/tests/"' in push
+
+
+def test_no_guard_file_imports_a_tree_the_snapshot_does_not_ship():
+    """push_code.sh ships sensorbench/, examples/, docker/ and tests/ only: a guard file importing scripts/ fails collection in the job."""
+    listed = [
+        line.strip()
+        for line in (HF_JOBS / "halo_guard_tests.txt").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    unshipped = re.compile(r"^\s*(from|import) (scripts|docker|examples|skills)\b", re.MULTILINE)
+    offenders = [rel for rel in listed if unshipped.search((ROOT / rel).read_text())]
+    assert not offenders, f"guard files import a tree the snapshot does not ship: {offenders}"

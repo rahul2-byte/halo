@@ -3,8 +3,7 @@
 # (sensorbench/tests/test_phase_guard_order.py checks that). The image runs Halo v1.3.0 except the overlaid files, so a
 # test that imports a module this repo changed without overlaying it (the list below) would test the wrong code and is
 # left out: the 38 tests that import overlaid modules minus these.
-# Left out (17 of the 38 that import an overlaid module): each imports a changed, non-overlaid module, e.g. halo.environments.episodes.messages, halo.environments.protocols.mcp, halo.weight_sync.clients.*, halo.models.moe.family_specs, halo.distributed.expert_parallel.families.inkling2.
-tests/cpu/benchmarks/test_reference_rl_metrics.py
+# Left out (18 of the 38 that import an overlaid module): 17 import a changed, non-overlaid module (e.g. halo.environments.episodes.messages, halo.environments.protocols.mcp, halo.weight_sync.clients.*, halo.models.moe.family_specs, halo.distributed.expert_parallel.families.inkling2); test_reference_rl_metrics.py imports scripts/, which the code snapshot does not ship.
 tests/cpu/diagnostics/test_phase_events.py
 tests/cpu/environments/test_effort_interaction_budgets.py
 tests/cpu/environments/test_ray_engine_abort_retry.py
