@@ -14,8 +14,9 @@ from trl.trainer.utils import pad
 
 from halo.diagnostics.phase_timers import Phase
 from halo.environments.episodes.candidate_logprobs import NO_CANDIDATE_ID, NO_CANDIDATE_LOGP
-from halo.environments.episodes.episode_keys import EPISODE_INVALID_REASON_KEY, solve_verdict
+from halo.environments.episodes.episode_keys import EPISODE_INVALID_REASON_KEY, REWARD_COMPONENTS_KEY, solve_verdict
 from halo.environments.rollouts.episode_loop import RolloutResult
+from halo.rewards.terms import component_key
 from halo.runtime.consensus import DeferredRankFailure, rank_max, reject_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.rollout_metrics import group_solve_counts
@@ -164,6 +165,22 @@ def _stack_candidates(
 
 def rollout_valid_mask(rollout_results: list[RolloutResult], device: torch.device) -> torch.Tensor:
     return torch.tensor([r.counts_toward_baseline for r in rollout_results], device=device, dtype=torch.bool)
+
+
+OBJECTIVE_COMPONENT = component_key("objective")
+"""The reward component carrying the environment's objective (correctness, in [0, 1]) once priced."""
+
+
+def rollout_objectives(rollout_results: list[RolloutResult], device: torch.device) -> torch.Tensor:
+    """Each episode's objective component. An episode with no trajectory (an env error) has no grade and reads 0;
+    a settled trajectory missing the component raises, as it would mean the reward was not priced."""
+    values = []
+    for r in rollout_results:
+        if r.trajectory is None:
+            values.append(0.0)
+        else:
+            values.append(r.trajectory.info[REWARD_COMPONENTS_KEY][OBJECTIVE_COMPONENT])
+    return torch.tensor(values, device=device, dtype=torch.float32)
 
 
 def batch_reward_std(rewards: torch.Tensor) -> float:
@@ -598,10 +615,10 @@ class StepBatchMixin:
             drop_traj = ~valid_mask
             world.fraction("sampling/invalid_episode_frac", drop_traj.sum(), drop_traj.numel())
             if self.async_config.drop_degenerate_groups:
-                # Judged on the environment's reward: the trainer's reasoning terms are length regularizers,
-                # and a group tied on everything else would train on its members' reasoning lengths alone.
-                env_rewards = torch.tensor([r.total_reward for r in rows.rollout_results], device=device)
-                degenerate = degenerate_group_mask(env_rewards, num_generations, valid_mask=valid_mask)
+                # Judged on the objective (correctness) only. The shaping terms (tool-turn cost, length) differ across
+                # an all-wrong group, so judging the total would keep it and train its members' lengths as noise.
+                objectives = rollout_objectives(rows.rollout_results, device)
+                degenerate = degenerate_group_mask(objectives, num_generations, valid_mask=valid_mask)
                 drop_traj |= degenerate
                 world.fraction(DEGENERATE_GROUP_FRAC_KEY, degenerate.sum(), degenerate.numel())
             if self.args.mask_truncated_completions:

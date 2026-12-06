@@ -28,3 +28,15 @@ def efficiency_terms(
         length_term = -abs(length_penalty) * min(1.0, est_tokens / length_budget_tokens)
     tool_term = -abs(tool_call_penalty) * max(0, tool_turns) if tool_call_penalty else 0.0
     return length_term, tool_term
+
+
+def overlong_term(*, truncated: bool, penalty: float) -> float:
+    """``-penalty`` for an episode the token budget or the engine cut short, else 0.0.
+
+    DAPO's overlong penalty (Yu et al. 2025, arXiv:2503.14476). A cut episode answers nothing, so its objective is 0
+    like a wrong answer's; this term makes it score strictly below one, so the policy learns to stop rather than run
+    to the cap. A ``penalty`` below 0 is refused.
+    """
+    if penalty < 0:
+        raise ValueError(f"overlong penalty must be >= 0, got {penalty}")
+    return -penalty if truncated and penalty else 0.0

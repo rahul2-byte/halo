@@ -35,6 +35,9 @@ from halo.trainers.grpo.objective.loss_inputs import (
 )
 from halo.trainers.metrics.token_metrics import effective_loss_mask
 
+PPO_OLD_LOGPS_KEY = "old_per_token_logps"
+"""The batch key TRL's loss reads as the PPO clip's denominator (``old_per_token_logps``)."""
+
 
 def loss_forward_weight_blocker(
     *,
@@ -126,14 +129,23 @@ class LossForwardImportanceMixin(LossForwardSeamMixin):
         loss_mask = effective_loss_mask(seam).bool()
         corrected = logps_diff = None
         if self._is_correction:
+            sampling_logps = seam[IS_SAMPLING_LOGPS_KEY]
             corrected = seam[IS_CORRECTED_MASK_KEY]
             ratio, logps_diff = compute_token_is_ratio(
-                logps, seam[IS_SAMPLING_LOGPS_KEY], corrected, self.vllm_importance_sampling_clip_max
+                logps, sampling_logps, corrected, self.vllm_importance_sampling_clip_max
             )
+            # The PPO clip's denominator is the policy that generated the round (the sampler's logprobs), so the clip
+            # bounds the drift from that policy. Against the round-start logps it is identically 1 at one optimizer step,
+            # which made the clip inert. Uncorrected tokens take the current logps, so their coefficient is 1.
+            seam[PPO_OLD_LOGPS_KEY] = torch.where(corrected, sampling_logps, logps)
+            # The clipped coefficient above already carries the sampler-to-trainer ratio, so the multiplier TRL applies
+            # on top is 1 (0 at a forced close), not the ratio again.
             forced = seam.get(IS_FORCED_ZERO_KEY)
+            multiplier = torch.ones_like(logps)
             if forced is not None:
+                multiplier = multiplier.masked_fill(forced, 0.0)
                 ratio = ratio.masked_fill(forced, 0.0)
-            seam[IMPORTANCE_RATIO_KEY] = ratio
+            seam[IMPORTANCE_RATIO_KEY] = multiplier
         else:
             ratio = seam[IMPORTANCE_RATIO_KEY]
         self._record_loss_forward_metrics(seam, logps, loss_mask, ratio, logps_diff, corrected)

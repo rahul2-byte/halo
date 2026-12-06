@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from sensorbench import prompts
-from sensorbench.efficiency import CHARS_PER_TOKEN, efficiency_terms
+from sensorbench.efficiency import CHARS_PER_TOKEN, efficiency_terms, overlong_term
 from sensorbench.grader import episode_stats, format_ok, grade, parse_final_answer
 from sensorbench.tamper import ALL_FLAGS as TAMPER_FLAGS, scan_episode
 from sensorbench.sandbox import (
@@ -294,7 +294,7 @@ if HALO_AVAILABLE:
         DEFAULT_TOOL_ERROR_PENALTY = 0.0
         requires_answer = True
         # reward/tamper: -tamper_penalty on a flagged episode (0.0 otherwise); reward/efficiency_*: sensorbench/efficiency.py
-        SHAPING_COMPONENTS = ("tamper", "efficiency_length", "efficiency_tool_calls")
+        SHAPING_COMPONENTS = ("tamper", "efficiency_length", "efficiency_tool_calls", "efficiency_overlong")
 
         def __init__(
             self,
@@ -318,6 +318,7 @@ if HALO_AVAILABLE:
             efficiency_length_penalty: float = 0.0,
             efficiency_length_budget_tokens: int = 4096,
             efficiency_tool_call_penalty: float = 0.0,
+            efficiency_overlong_penalty: float = 0.0,
             **kwargs,
         ):
             self.data_root = str(data_root)
@@ -325,6 +326,7 @@ if HALO_AVAILABLE:
             self.efficiency_length_penalty = float(efficiency_length_penalty)
             self.efficiency_length_budget_tokens = int(efficiency_length_budget_tokens)
             self.efficiency_tool_call_penalty = float(efficiency_tool_call_penalty)
+            self.efficiency_overlong_penalty = float(efficiency_overlong_penalty)
             # free local tamper rules (sensorbench/tamper.py); None = off, else flagged episodes get shaping -penalty
             self.tamper_penalty = None if tamper_penalty is None else abs(float(tamper_penalty))
             self.tamper_zero_objective = bool(tamper_zero_objective)
@@ -455,7 +457,9 @@ if HALO_AVAILABLE:
             grade_ = self._apply_tamper(trajectory, self._grade_objective(trajectory, context))
             return self._apply_efficiency(trajectory, grade_)
         def _apply_efficiency(self, trajectory, grade_: EpisodeGrade) -> EpisodeGrade:
-            if not (self.efficiency_length_penalty or self.efficiency_tool_call_penalty):
+            if not (
+                self.efficiency_length_penalty or self.efficiency_tool_call_penalty or self.efficiency_overlong_penalty
+            ):
                 return grade_
             length_term, tool_term = efficiency_terms(
                 correct=grade_.objective >= 1.0,
@@ -465,8 +469,9 @@ if HALO_AVAILABLE:
                 length_budget_tokens=self.efficiency_length_budget_tokens,
                 tool_call_penalty=self.efficiency_tool_call_penalty,
             )
+            overlong = overlong_term(truncated=bool(trajectory.truncated), penalty=self.efficiency_overlong_penalty)
             return EpisodeGrade(grade_.objective, {**grade_.shaping, "efficiency_length": length_term,
-                                                   "efficiency_tool_calls": tool_term})
+                                                   "efficiency_tool_calls": tool_term, "efficiency_overlong": overlong})
         @staticmethod
         def _assistant_chars(trajectory) -> int:
             return sum(len(str(m.content or "")) for m in trajectory.messages if m.role == "assistant")

@@ -17,6 +17,7 @@ HALO_OVERLAY=(
   halo/diagnostics/micro_batch_shape.py
   halo/diagnostics/diagnostic_guard.py
   halo/trainers/grpo/environmental/step_batch.py
+  halo/trainers/grpo/environmental/loss/loss_forward_weights.py
   halo/trainers/grpo/phase_timing.py
   halo/environments/rollouts/episode_loop.py
   halo/environments/episodes/messages.py
