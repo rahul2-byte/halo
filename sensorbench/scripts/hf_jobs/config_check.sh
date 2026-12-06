@@ -6,7 +6,7 @@
 # facts (SERVED_MODEL / VLLM_MAX_MODEL_LEN, from env_grpo_ng.sh defaults) so a localhost URL or a window mismatch fails here.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
-CFG="${1:-examples/grpo/environmental/sensorbench/qwen3-4b-sensorbench-smoke.yaml}"; shift || true
+CFG="${1:-examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-smoke.yaml}"; shift || true
 MODEL="$(grep -m1 "^model_name_or_path:" "$REPO_ROOT/$CFG" | sed "s/^model_name_or_path: *//; s/ *#.*//")"  # the config is the only source
 NG_ENV=(); if [ "${NG:-0}" = 1 ]; then
   NG_ENV=(-e SB_NETWORK_GROUP=1 -e SERVED_MODEL="$MODEL" -e VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}")

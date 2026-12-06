@@ -1,10 +1,10 @@
 # SMOKE for the Qwen3.5-4B RL step (runs/q35_grpo_smoke.md): 5 steps, 8 prompts x 4 generations.
-# Launch: sensorbench/scripts/hf_jobs/env_grpo_ng.sh with CONFIG=<this file>, MODEL=rahulsingh22/sensorbench-q35-sft-v3-merged,
-#   VLLM_TOOL_PARSER=qwen3_coder VLLM_REASONING_PARSER=qwen3 VLLM_SERVE_EXTRA=--language-model-only (the eval's serve flags).
+# Launch: sensorbench/scripts/hf_jobs/env_grpo_ng.sh with CONFIG=<this file> (the launcher's default; its serve flags are the
+#   eval's Qwen3.5 set: qwen3_coder tool parser, qwen3 reasoning parser, --language-model-only).
 # Start point: the merged SFT model (a full model: vLLM serves one model, config_check asserts served == trainer model).
 # Data: sensorbench/scripts/make_rl_dataset.py output (rl_pool.jsonl, 1,500 items, never used for SFT).
 #
-# Environment = t16libs, the eval setting: 16 tool turns + forced final answer, stateful sandbox with sci libs,
+# Environment = t16libs, the eval setting: up to 10 tool-capable turns + one forced final answer, stateful sandbox with sci libs,
 # efficient_libs prompt, turn reminder. Thinking on; the previous turn's reasoning is carried (see carry_reasoning below).
 #
 # Research-backed choices (adopt, not ablated; see the env_kwargs comments):
@@ -24,12 +24,13 @@ model_name_or_path: rahulsingh22/sensorbench-q35-sft-v3-wise075
 # so vLLM loads plain merged weights through its normal path.
 use_peft: true
 # Speed settings (runs/q35_grpo_speed2.md): one step of bounded staleness (the next rollouts run while this step trains),
-# a per-episode deadline (engine-serving seconds; a straggler is cancelled, not waited for), and an HTTP timeout long
-# enough for an 8192-token turn (~60 tok/s on a 4B model is ~140 s, past the 120 s default).
+# a per-episode deadline (engine-serving seconds; a straggler is cancelled, not waited for), and an HTTP timeout for one
+# 8192-token turn: at ~133 tok/s single-stream that is ~62 s, so 150 s leaves room for queueing. episode_timeout 420 is
+# under 80% of the trainer's 60-min NCCL watchdog (env_grpo_ng_trainer.sh sets DIST_NCCL_TIMEOUT_MINUTES=60).
 enable_prefetch: true
 prefetch_depth: 1
-episode_timeout: 180
-request_timeout: 300
+episode_timeout: 420
+request_timeout: 150
 lora_r: 64
 lora_alpha: 128
 lora_target_modules:
@@ -49,7 +50,7 @@ lora_target_modules:
 attn_implementation: flash_attention_2 # launcher overrides this per flavor (flavor_attn): auto on h200
 
 environment_type: sensorbench
-max_turns: 10                          # tool-capable replies (speed run: the 16-turn tail is cut; baseline uses ~4.5 calls); +1 forced final
+max_turns: 10                          # tool-capable replies (baseline uses ~4.5 calls); +1 forced final
 environment_kwargs:
   data_root: /workspace/data/sensorbench
   sandbox_backend: auto
@@ -91,7 +92,7 @@ rollout_actor_budget: 64
 rollout_temperature: 0.7
 rollout_max_tokens: 8192               # per turn, as the eval
 max_train_row_tokens: 32768            # total sequence cap for a trained row
-rollout_max_episode_tokens: 14336      # generated tokens per episode (17 turns worst case); serve with --max-model-len 32768
+rollout_max_episode_tokens: 14336      # generated-token budget per episode; the trajectory stops growing at it. Served with --max-model-len 32768
 rollout_thinking: true                 # Qwen3.5 hybrid thinking, as the eval
 
 num_generations: 4
@@ -118,8 +119,9 @@ save_steps: 5
 save_total_limit: 3
 save_only_model: true
 logging_steps: 1
+log_phase_times: true
 report_to: none
-log_completions: true
+log_completions: false                 # a rich table of every completion is ~14k lines per step
 push_to_hub: true
 hub_model_id: rahulsingh22/sensorbench-q35-grpo-smoke
 hub_private_repo: true

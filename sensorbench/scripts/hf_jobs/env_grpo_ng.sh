@@ -3,14 +3,85 @@
 # Trainer gets --rollout_server_url=http://<prefix>vllm:8000 (built inside the job) and VLLM_GROUP_HOST = its own IP for NCCL.
 # Knobs: TRAINER_FLAVOR / VLLM_FLAVOR (h200, rtx-pro-6000, l40sx1 for vLLM), TRAINER_RATE / VLLM_RATE ($/h, default per flavor),
 #   IMAGE (trainer), VLLM_IMAGE, ATTN (trainer attention; default sdpa on rtx-pro-6000), VLLM_UTIL (--gpu-memory-utilization),
-#   MAX_STEPS (passes --max_steps, e.g. 2 for a compatibility test), CONFIG (config path; the first argument wins over it).
+#   MAX_STEPS (passes --max_steps, e.g. 2 for a compatibility test), STEP_S_EST (seconds per RL step, for the TRAINER_MIN warning),
+#   CONFIG (config path; the first argument wins over it), VLLM_TOOL_PARSER / VLLM_REASONING_PARSER / VLLM_SERVE_EXTRA (serve flags).
 # Usage: [DRY_RUN=1] env_grpo_ng.sh [config relative to repo root] [halo args...]
+# Rule 19: the config must set use_peft true and LoRA r64 / alpha 128 on every linear module; refused before any hf call.
 # SCHED_MAX_MIN (default 8): cancel both jobs if either is still SCHEDULING after that long. Launch output: LAUNCH_LOG.
-# LAUNCH_ORDER (default trainer-first when flavors differ) and VLLM_FALLBACK_FLAVORS (default "rtx-pro-6000 h200"); group name is unique per run.
-# Cost control: cancels the vLLM job as soon as the trainer is terminal, or on Ctrl-C/TERM, or if vLLM dies first.
+# LAUNCH_ORDER (default trainer-first when flavors differ) and VLLM_FALLBACK_FLAVORS (default empty: no fallback unless set).
+# Cost control: any exit before both jobs are terminal (error, signal, Ctrl-C) cancels the jobs still running.
+# RUNS (default: the white/runs folder) holds jobs.json and the logs.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
-CFG="${1:-${CONFIG:-examples/grpo/environmental/sensorbench/qwen3-4b-sensorbench-smoke.yaml}}"; shift || true
+CFG="${1:-${CONFIG:-examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-smoke.yaml}}"; shift || true
+CFG_PATH="$REPO_ROOT/$CFG"; [ -f "$CFG_PATH" ] || CFG_PATH="$CFG"   # repo-relative, or an absolute path
+[ -f "$CFG_PATH" ] || { echo "config not found: $CFG" >&2; exit 1; }
+
+# Rule 19 gate (LoRA r64, alpha 128, all linear modules incl. GDN; never full weights). Stdlib only: the laptop has no PyYAML,
+# and the four keys are top-level scalars or one list, so anything it cannot read exactly is refused.
+# Prints max_steps (empty if the config has none) on success; exits 1 with the reason otherwise.
+lora_guard() {
+  python3 - "$1" <<'PY'
+import re, sys
+path = sys.argv[1]
+KEYS = {"use_peft", "lora_r", "lora_alpha", "lora_target_modules", "max_steps"}
+REQUIRED = "q_proj k_proj v_proj o_proj in_proj_qkv in_proj_z in_proj_a in_proj_b out_proj gate_proj up_proj down_proj".split()
+
+def refuse(msg):
+    print(f"REFUSED: {path}: {msg}. Rule 19: use_peft true, lora_r 64, lora_alpha 128, and lora_target_modules "
+          f"with every linear module (incl. the GDN in_proj_*/out_proj).", file=sys.stderr)
+    sys.exit(1)
+
+seen, modules, list_open = {}, [], False
+for raw in open(path, encoding="utf-8").read().splitlines():
+    line = re.sub(r"\s+#.*$", "", raw).rstrip()
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    top = re.match(r"^([A-Za-z_]\w*):\s*(.*)$", line)
+    if top:
+        list_open = False
+        key, val = top.group(1), top.group(2).strip()
+        if key in KEYS:
+            if key in seen:
+                refuse(f"duplicate key {key}")
+            seen[key] = val
+            if key == "lora_target_modules":
+                if val == "":
+                    list_open = True
+                elif val.startswith("[") and val.endswith("]"):
+                    modules.extend(x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip())
+                else:
+                    refuse(f"lora_target_modules must be a list, got {val!r}")
+        continue
+    item = re.match(r"^\s*-\s+(.+?)\s*$", line)
+    if item and list_open:
+        modules.append(item.group(1).strip("'\""))
+for key in ("use_peft", "lora_r", "lora_alpha", "lora_target_modules"):
+    if key not in seen:
+        refuse(f"{key} is missing")
+if seen["use_peft"] not in ("true", "True"):
+    refuse(f"use_peft is {seen['use_peft']!r}, must be true")
+for key, want in (("lora_r", 64), ("lora_alpha", 128)):
+    if not re.fullmatch(r"\d+", seen[key]) or int(seen[key]) != want:
+        refuse(f"{key} is {seen[key]!r}, must be {want}")
+missing = [m for m in REQUIRED if m not in modules]
+if missing:
+    refuse(f"lora_target_modules lacks {' '.join(missing)}")
+steps = seen.get("max_steps", "")
+print(steps if re.fullmatch(r"\d+", steps) else "")
+PY
+}
+CFG_MAX_STEPS="$(lora_guard "$CFG_PATH")"
+# The same keys on the command line would bypass the config the guard just read.
+for a in "$@"; do
+  case "$a" in
+    --use_peft|--use_peft=*|--lora_r|--lora_r=*|--lora_alpha|--lora_alpha=*|--lora_target_modules|--lora_target_modules=*)
+      echo "REFUSED: $a on the command line overrides rule 19's LoRA setting; set it in the config instead." >&2; exit 1;;
+  esac
+done
+# The trainer reads the config under /workspace, so it must be a repo-relative path.
+case "$CFG_PATH" in "$REPO_ROOT"/*) CFG="${CFG_PATH#"$REPO_ROOT"/}";; *) echo "config must live under $REPO_ROOT: $CFG_PATH" >&2; exit 1;; esac
+
 GROUP="${GROUP:-sb-grpo-$(date -u +%m%d%H%M%S)}"   # unique per run: a stale group must not pin the location
 TRAINER_MIN="${TRAINER_MIN:-60}"; VLLM_MIN="${VLLM_MIN:-65}"
 TRAINER_FLAVOR="${TRAINER_FLAVOR:-rtx-pro-6000}"; VLLM_FLAVOR="${VLLM_FLAVOR:-rtx-pro-6000}"
@@ -20,17 +91,22 @@ TRAINER_IMAGE="${IMAGE_OVERRIDE:-$(flavor_image "$TRAINER_FLAVOR")}"
 EXTRA=(); ATTN_VAL="$(flavor_attn "$TRAINER_FLAVOR")"
 [ -z "$ATTN_VAL" ] || EXTRA+=(--attn_implementation="$ATTN_VAL")
 [ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
+# Trainer wall time: a warning, not a refusal (defaults kept). Start-up is about 20 min.
+STEP_S_EST="${STEP_S_EST:-750}"; MAX_STEPS_EFF="${MAX_STEPS:-$CFG_MAX_STEPS}"
+if [ -n "$MAX_STEPS_EFF" ]; then
+  NEED_MIN=$(( MAX_STEPS_EFF * STEP_S_EST / 60 + 20 ))
+  [ "$NEED_MIN" -le "$TRAINER_MIN" ] || echo "WARN: max_steps=$MAX_STEPS_EFF x STEP_S_EST=${STEP_S_EST}s + 20 min start-up = ~${NEED_MIN} min, above TRAINER_MIN=${TRAINER_MIN}: the trainer may time out before its last step (raise TRAINER_MIN, or set STEP_S_EST to the measured step time)." >&2
+fi
 VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0}"
 # One source for the start model: the config's model_name_or_path (vLLM serves it, the trainer loads it).
-MODEL="$(grep -m1 "^model_name_or_path:" "$CFG" | sed "s/^model_name_or_path: *//; s/ *#.*//")"
+MODEL="$(grep -m1 "^model_name_or_path:" "$CFG_PATH" | sed "s/^model_name_or_path: *//; s/ *#.*//" || true)"
 [ -n "$MODEL" ] || { echo "no model_name_or_path in $CFG" >&2; exit 1; }
-# Serve flags (defaults = the Qwen3 instruct run). Qwen3.5 (eval.sh): VLLM_TOOL_PARSER=qwen3_coder VLLM_REASONING_PARSER=qwen3
-#   VLLM_SERVE_EXTRA=--language-model-only. VLLM_SERVE_EXTRA is split on spaces.
-VLLM_TOOL_PARSER="${VLLM_TOOL_PARSER:-hermes}"
-REASONING=(); [ -n "${VLLM_REASONING_PARSER:-}" ] && REASONING=(--reasoning-parser "$VLLM_REASONING_PARSER")
-SERVE_EXTRA=(); read -r -a SERVE_EXTRA <<<"${VLLM_SERVE_EXTRA:-}"
+# Serve flags: the Qwen3.5 set eval.sh uses (the config above is Qwen3.5). An empty VLLM_REASONING_PARSER or VLLM_SERVE_EXTRA turns it off.
+VLLM_TOOL_PARSER="${VLLM_TOOL_PARSER:-qwen3_coder}"
+REASONING=(); [ -n "${VLLM_REASONING_PARSER-qwen3}" ] && REASONING=(--reasoning-parser "${VLLM_REASONING_PARSER-qwen3}")
+SERVE_EXTRA_STR=${VLLM_SERVE_EXTRA-"--language-model-only"}; SERVE_EXTRA=(); read -r -a SERVE_EXTRA <<<"$SERVE_EXTRA_STR"
 WHAT_PREFIX="${WHAT_PREFIX:-G1 env-GRPO smoke}"; TASK_ID="${TASK_ID:-G1}"
-RUNS=/home/zeek/Project/slop/white/runs
+RUNS="${RUNS:-$REPO_ROOT/../runs}"
 TAG="${TAG:-g1_env_grpo_smoke}"
 # Everything that depends on the vLLM flavor lives here, so a fallback flavor gets its own rate, util and command.
 set_vllm() { # flavor
@@ -51,10 +127,12 @@ set_vllm "$VLLM_FLAVOR"
 # Launch order: the scarcer/pricier flavor first (the group is pinned to where its first job lands). Default trainer-first when
 # the flavors differ, vllm-first when equal. Override with LAUNCH_ORDER=trainer-first|vllm-first.
 if [ "$TRAINER_FLAVOR" != "$VLLM_FLAVOR" ]; then LAUNCH_ORDER="${LAUNCH_ORDER:-trainer-first}"; else LAUNCH_ORDER="${LAUNCH_ORDER:-vllm-first}"; fi
-VLLM_FALLBACK_FLAVORS="${VLLM_FALLBACK_FLAVORS-rtx-pro-6000 h200}"   # set empty to forbid fallbacks (:- would refill it)
+# No fallback unless the caller names flavors here (only tried after a group-location refusal, trainer-first).
+VLLM_FALLBACK_FLAVORS="${VLLM_FALLBACK_FLAVORS:-}"
 TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVOR" --timeout "${TRAINER_MIN}m"
   --network-group "$GROUP" --network-alias trainer --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
+  -e SERVED_MODEL="$MODEL" -e VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-32768}"
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -e HALO_TORCH_GATED_BACKWARD="${HALO_TORCH_GATED_BACKWARD:-0}" -e HALO_WEIGHT_SYNC_PARITY_PROBE="${PARITY_PROBE:-warn}"
   -v "$HERE:/jobs:ro" "$TRAINER_IMAGE" --
@@ -70,7 +148,7 @@ fi
 spend_guard_check "$GUARD_COST"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY RUN, nothing launched. Commands (token passed by name only, never printed):"
-  echo "# launch order: ${LAUNCH_ORDER}; vLLM fallbacks if refused (trainer-first only): ${VLLM_FALLBACK_FLAVORS}"
+  echo "# launch order: ${LAUNCH_ORDER}; vLLM fallbacks if refused (trainer-first only): ${VLLM_FALLBACK_FLAVORS:-none}"
   if [ "$LAUNCH_ORDER" = trainer-first ]; then
     echo "# 1. trainer:"; printf '%q ' "${TRAIN_CMD[@]}"; echo; echo "# 2. vLLM:"; printf '%q ' "${VLLM_CMD[@]}"; echo
   else
@@ -94,7 +172,20 @@ cancel_all() {
     fi
   done
 }
-trap 'echo "interrupted"; cancel_all; exit 130' INT TERM
+# EXIT trap (any exit: error, signal, normal end before both jobs are terminal): cancel every job not yet terminal.
+# A finished pair has nothing to cancel, so the normal path costs no extra call beyond cancel_all.
+cancel_unfinished() {
+  local j s
+  for j in "$TID" "$VID"; do
+    [ -n "$j" ] || continue
+    s="$(stage "$j")"
+    terminal "$s" && continue
+    [ "$s" = CANCELING ] && continue
+    if hf jobs cancel "$j" >/dev/null 2>&1; then echo "cancel sent on exit (stage $s): $j"; else echo "cancel failed or already ended on exit (stage $s): $j" >&2; fi
+  done
+}
+trap cancel_unfinished EXIT
+trap 'echo "interrupted"; exit 130' INT TERM
 
 LAUNCH_LOG="${LAUNCH_LOG:-$RUNS/${TAG}_launch.log}"; LAUNCH_LAST="$LAUNCH_LOG.last"
 # Full `hf jobs run` output goes to LAUNCH_LOG. Only an `id=<24 hex>` / `id: <24 hex>` line is accepted as a job id (never any
@@ -151,6 +242,7 @@ else
 fi
 
 RC=0; bad=0
+T0=$SECONDS   # start of the watch; the SCHEDULING guard measures from here
 while :; do
   sleep 30
   ts=$(stage "$TID"); vs=$(stage "$VID")
@@ -166,7 +258,7 @@ while :; do
 done
 cancel_all
 sleep 5
-hf jobs logs "$VID" > "$RUNS/${TAG}_vllm.log" 2>&1 || true
-hf jobs logs "$TID" > "$RUNS/${TAG}_trainer.log" 2>&1 || true
+[ -z "$VID" ] || hf jobs logs "$VID" > "$RUNS/${TAG}_vllm.log" 2>&1 || true
+[ -z "$TID" ] || hf jobs logs "$TID" > "$RUNS/${TAG}_trainer.log" 2>&1 || true
 echo "logs: $RUNS/${TAG}_{vllm,trainer}.log  (rc=$RC). Now run: hf jobs ps (must be empty); record real cost in runs/spend.json"
 exit $RC
