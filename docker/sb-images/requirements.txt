@@ -1,0 +1,5 @@
+# The sci-lib pins of install_sci_libs.sh (SCI_PINS), plus hf-transfer. Keep the first three in sync with that script.
+scipy==1.17.0
+statsmodels==0.14.6
+scikit-learn==1.8.0
+hf-transfer==0.1.9

@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# REFUSED. This legacy path builds vLLM and installs packages at job runtime (vllm_env.sh, install_sci_libs.sh).
+# Use env_grpo_ng.sh: its jobs run the digest-pinned images in images.lock, with nothing installed at start.
+echo "env_grpo_inner.sh is refused: it installs packages at job runtime. Launch with env_grpo_ng.sh instead." >&2
+exit 1
+# Everything below is the retired path, kept only as history until it is deleted.
 # Runs INSIDE a 2-GPU job after job_bootstrap: dataset -> vLLM server on GPU 1 -> trainer on GPU 0.
 # Usage: env_grpo_inner.sh <config.yaml> [halo args...]
 set -euo pipefail

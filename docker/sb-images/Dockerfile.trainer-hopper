@@ -1,0 +1,10 @@
+# SensorBench trainer image, h200 / h200x* (Hopper): the Halo trainer pinned by digest plus the sci-lib pins,
+# so an HF Job installs nothing at start. Built on a free cloud builder, never on the laptop (see images.lock).
+# The base digest is the manifest in manifests/hopper-1.3.0.manifest.json (sha256 of that file = the digest).
+ARG BASE=public.ecr.aws/whitecircle/halo@sha256:aaeab65bf047504335f83964f88e41575e0d7d4b7e3562392b68f297701425c5
+FROM ${BASE}
+
+COPY constraints.txt requirements.txt /opt/sb/
+# numpy and pandas stay at the image's versions (constraints.txt); torch and the rest are not touched.
+RUN uv pip install --system --no-cache -c /opt/sb/constraints.txt -r /opt/sb/requirements.txt \
+ && python3 -c "import numpy, pandas, scipy, statsmodels, sklearn, hf_transfer; print('sb trainer image: sci libs ok', numpy.__version__, pandas.__version__, scipy.__version__, statsmodels.__version__, sklearn.__version__)"

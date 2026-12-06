@@ -1,0 +1,4 @@
+# numpy and pandas as the Halo 1.3.0 trainer image ships them (runs/q35_speed5_trainer.log:2041,
+# "sci libs: numpy 2.4.6 pandas 2.3.3"). The resolver must not move them.
+numpy==2.4.6
+pandas==2.3.3
