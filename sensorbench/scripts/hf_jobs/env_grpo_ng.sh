@@ -6,6 +6,13 @@
 #   MAX_STEPS (passes --max_steps, e.g. 2 for a compatibility test), STEP_S_EST (seconds per RL step, for the TRAINER_MIN warning),
 #   CONFIG (config path; the first argument wins over it), VLLM_TOOL_PARSER / VLLM_REASONING_PARSER / VLLM_SERVE_EXTRA (serve flags).
 # Usage: [DRY_RUN=1] env_grpo_ng.sh [config relative to repo root] [halo args...]
+# Run it under systemd, so a stop or a suspend cannot orphan paid jobs: systemd-run gives TimeoutStopSec=300, which
+# leaves the launcher time to send and verify both cancels after SIGTERM (a SIGKILL cannot be trapped; the in-job
+# dead-man switches end the jobs then):
+#   systemd-run --user --collect --property=TimeoutStopSec=300 --setenv=PATH=$PATH --unit=sb-<tag> bash -c \
+#     'cd <repo> && set -a && . ./.env && set +a && TAG=<tag> <knobs> bash sensorbench/scripts/hf_jobs/env_grpo_ng.sh <config>'
+# Without systemd the launcher warns at start. Timeouts: TRAINER_MIN defaults to MAX_STEPS x STEP_S_EST + 20 min start-up
+# + 10 min; VLLM_MIN defaults to TRAINER_MIN + 5. Both print when computed.
 # Rule 19: the config must set use_peft true and LoRA r64 / alpha 128 on every linear module; refused before any hf call.
 # SCHED_MAX_MIN (default 8): cancel both jobs if either is still SCHEDULING after that long. Launch output: LAUNCH_LOG.
 # LAUNCH_ORDER (default trainer-first when flavors differ) and VLLM_FALLBACK_FLAVORS (default empty: no fallback unless set).
@@ -13,8 +20,10 @@
 # RUNS (default: the white/runs folder) holds jobs.json and the logs.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
+[ -n "${INVOCATION_ID:-}" ] || echo "WARNING: not under systemd-run: if this launcher is killed or the laptop suspends, its paid jobs run to their timeout (see the header for the systemd-run line)." >&2
 . "$(dirname "$0")/job_watch.sh"
 CFG="${1:-${CONFIG:-examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-smoke.yaml}}"; shift || true
+HALO_ARGS=("$@")   # the trainer's extra halo args (the build_train_cmd function below reads them)
 CFG_PATH="$REPO_ROOT/$CFG"; [ -f "$CFG_PATH" ] || CFG_PATH="$CFG"   # repo-relative, or an absolute path
 [ -f "$CFG_PATH" ] || { echo "config not found: $CFG" >&2; exit 1; }
 
@@ -84,7 +93,7 @@ done
 case "$CFG_PATH" in "$REPO_ROOT"/*) CFG="${CFG_PATH#"$REPO_ROOT"/}";; *) echo "config must live under $REPO_ROOT: $CFG_PATH" >&2; exit 1;; esac
 
 GROUP="${GROUP:-sb-grpo-$(date -u +%m%d%H%M%S)}"   # unique per run: a stale group must not pin the location
-TRAINER_MIN="${TRAINER_MIN:-60}"; VLLM_MIN="${VLLM_MIN:-65}"
+TRAINER_MIN="${TRAINER_MIN:-}"; VLLM_MIN="${VLLM_MIN:-}"   # defaults below, once MAX_STEPS and STEP_S_EST are known
 TRAINER_FLAVOR="${TRAINER_FLAVOR:-rtx-pro-6000}"; VLLM_FLAVOR="${VLLM_FLAVOR:-rtx-pro-6000}"
 TRAINER_RATE="${TRAINER_RATE:-$(flavor_rate "$TRAINER_FLAVOR")}"
 VLLM_RATE_SET="${VLLM_RATE:-}"; VLLM_UTIL_SET="${VLLM_UTIL:-}"
@@ -95,6 +104,12 @@ EXTRA=(); ATTN_VAL="$(flavor_attn "$TRAINER_FLAVOR")"
 [ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
 # Trainer wall time: a warning, not a refusal (defaults kept). Start-up is about 20 min.
 STEP_S_EST="${STEP_S_EST:-750}"; MAX_STEPS_EFF="${MAX_STEPS:-$CFG_MAX_STEPS}"
+if [ -z "$TRAINER_MIN" ]; then
+  if [ -n "$MAX_STEPS_EFF" ]; then TRAINER_MIN=$(( MAX_STEPS_EFF * STEP_S_EST / 60 + 30 )); else TRAINER_MIN=60; fi
+  echo "TIMEOUT: trainer ${TRAINER_MIN} min = max_steps x STEP_S_EST + 20 min start-up + 10 min (set TRAINER_MIN to override)." >&2
+fi
+VLLM_MIN="${VLLM_MIN:-$(( TRAINER_MIN + 5 ))}"
+echo "TIMEOUT: vLLM ${VLLM_MIN} min (trainer + 5 min)." >&2
 if [ -n "$MAX_STEPS_EFF" ]; then
   NEED_MIN=$(( MAX_STEPS_EFF * STEP_S_EST / 60 + 20 ))
   [ "$NEED_MIN" -le "$TRAINER_MIN" ] || echo "WARN: max_steps=$MAX_STEPS_EFF x STEP_S_EST=${STEP_S_EST}s + 20 min start-up = ~${NEED_MIN} min, above TRAINER_MIN=${TRAINER_MIN}: the trainer may time out before its last step (raise TRAINER_MIN, or set STEP_S_EST to the measured step time)." >&2
@@ -143,6 +158,7 @@ VLLM_FALLBACK_FLAVORS="${VLLM_FALLBACK_FLAVORS:-}"
 # both against the preflight's pass before any GPU work (pre_gpu.sh); the gate below checks the pass against them too.
 SNAP_SHA="$(current_snapshot_sha || true)"
 JOBS_SHA="$(python3 "$HERE/snapshot_hash.py" --jobs-only "$HERE")"
+build_train_cmd() { # the trainer's run command; VLLM_JOB_ID is set when the vLLM job is already up (vllm-first order)
 TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVOR" --timeout "${TRAINER_MIN}m"
   --network-group "$GROUP" --network-alias trainer --secrets HF_TOKEN --secrets WHITECIRCLE_API_KEY
   -e CODE_REPO="$CODE_REPO" -e DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
@@ -151,9 +167,11 @@ TRAIN_CMD=(hf jobs run --detach --name "${TAG}-trainer" --flavor "$TRAINER_FLAVO
   -e HALO_TORCH_GATED_BACKWARD="${HALO_TORCH_GATED_BACKWARD:-0}" -e HALO_WEIGHT_SYNC_PARITY_PROBE="${PARITY_PROBE:-warn}"
   -e EXPECT_SNAPSHOT_SHA="$SNAP_SHA"
   -e COMPILE_ROLE=trainer -e IMAGE="$TRAINER_IMAGE" -e GPU_FLAVOR="$TRAINER_FLAVOR" -e MODEL_ARCH="$MODEL_ARCH"
-  -e CACHE_REPO="$CACHE_REPO" -e COMPILE_CACHE_BASE=/workspace/cache
+  -e CACHE_REPO="$CACHE_REPO" -e COMPILE_CACHE_BASE=/workspace/cache -e VLLM_JOB_ID="${VID:-}"
   -v "$HERE:/jobs:ro" "$TRAINER_IMAGE" --
-  bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "${EXTRA[@]}" "$@")
+  bash /jobs/job_bootstrap.sh bash /jobs/env_grpo_ng_trainer.sh "$CFG" "${EXTRA[@]}" "${HALO_ARGS[@]}")
+}
+build_train_cmd
 
 echo "MAX COST: ${TRAINER_MIN}/60 x \$${TRAINER_RATE}/h (trainer ${TRAINER_FLAVOR}) + ${VLLM_MIN}/60 x \$${VLLM_RATE}/h (vLLM ${VLLM_FLAVOR}) = ~\$${MAXCOST} (group ${GROUP}, order ${LAUNCH_ORDER}; trainer image ${TRAINER_IMAGE##*:}, attn ${ATTN_VAL:-yaml/auto}, max_steps ${MAX_STEPS:-yaml}, vllm util ${VLLM_UTIL})"
 GUARD_VLLM_RATE="$VLLM_RATE"; for f in $VLLM_FALLBACK_FLAVORS; do r="${VLLM_RATE_SET:-$(flavor_rate "$f")}"; GUARD_VLLM_RATE=$(python3 -c "print(max($GUARD_VLLM_RATE,$r))"); done
@@ -183,26 +201,27 @@ if [ "${DRY_RUN:-0}" = 1 ]; then
 fi
 
 VID=""; TID=""; CANCEL_FAILED=0; CANCEL_TRIED=""
-# Every cancel is verified (cancel_verified in job_watch.sh): a job counts as cancelled only once it reads a terminal stage.
+# Every cancel is verified (job_watch.sh): all cancels are sent first, then all jobs are polled together (W2a).
 cancel_all() {
-  local j
+  local j ids=()
   for j in "$TID" "$VID"; do
     [ -n "$j" ] || continue
-    CANCEL_TRIED="$CANCEL_TRIED $j"
-    cancel_verified "$j" || CANCEL_FAILED=1
+    CANCEL_TRIED="$CANCEL_TRIED $j"; ids+=("$j")
   done
+  [ "${#ids[@]}" -eq 0 ] || cancel_jobs_verified "${ids[@]}" || CANCEL_FAILED=1
 }
-# EXIT trap (any exit: error, signal, interrupt before cancel_all ran): verify-cancel every job not yet terminal and not
+# EXIT trap (any exit: error, signal, interrupt before cancel_all ran): verify-cancel the jobs not yet terminal and not
 # already tried by cancel_all, so a job never gets a second round of cancels.
 cancel_unfinished() {
-  local j s
+  local j s ids=()
   for j in "$TID" "$VID"; do
     [ -n "$j" ] || continue
     case " $CANCEL_TRIED " in *" $j "*) continue;; esac
     s="$(job_stage "$j")"
     job_terminal "$s" && continue
-    cancel_verified "$j" || { echo "UNVERIFIED CANCEL on exit (job $j); exiting 4" >&2; exit 4; }
+    ids+=("$j")
   done
+  [ "${#ids[@]}" -eq 0 ] || cancel_jobs_verified "${ids[@]}" || { echo "UNVERIFIED CANCEL on exit; exiting 4" >&2; exit 4; }
 }
 trap cancel_unfinished EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
@@ -210,13 +229,26 @@ trap 'echo "interrupted"; exit 130' INT TERM
 LAUNCH_LOG="${LAUNCH_LOG:-$RUNS/${TAG}_launch.log}"; LAUNCH_LAST="$LAUNCH_LOG.last"
 # Full `hf jobs run` output goes to LAUNCH_LOG. Only an `id=<24 hex>` / `id: <24 hex>` line is accepted as a job id (never any
 # other hex string in an error message); otherwise print the output and fail (caller cancels whatever already launched).
-launch() { # name cmd...
-  local name="$1" out id; shift
-  out="$("$@" 2>&1)" || true
+launch() { # name cmd...   (prints the job id on stdout; on failure, anything it cancelled goes to stderr)
+  local name="$1" out id listed oids; shift
+  out="$(HF_TIMEOUT=120 "$@" 2>&1)" || true
   printf '%s\n' "$out" > "$LAUNCH_LAST"
   { echo "=== $(date -u +%FT%TZ) launch $name"; printf '%s\n' "$out"; } >> "$LAUNCH_LOG"
   id="$(printf '%s\n' "$out" | grep -Eio '(^|[^[:alnum:]_])id[=:][[:space:]]*[0-9a-f]{24}\b' | grep -Eo '[0-9a-f]{24}' | head -1)"
-  if [ -z "$id" ]; then echo "launch of $name failed, no id= line in output (full output in $LAUNCH_LOG):" >&2; printf '%s\n' "$out" | sed 's/^/  | /' >&2; return 1; fi
+  if [ -z "$id" ]; then
+    # Never continue with an unknown id: the job may exist. Find it by its unique name and cancel it.
+    echo "launch of $name: no job id in the output (full output in $LAUNCH_LOG). Looking for a job named ${TAG}-${name}:" >&2
+    listed="$(script -qc "timeout 60 uvx --from 'huggingface_hub>=1.8.0' hf jobs ps" /dev/null 2>/dev/null | strip_ansi | tr -d '\r' | grep -F "${TAG}-${name}" || true)"
+    oids="$(printf '%s\n' "$listed" | grep -Eo '[0-9a-f]{24}' | sort -u || true)"
+    if [ -n "$oids" ]; then
+      echo "POSSIBLE ORPHAN: cancelling $oids (named ${TAG}-${name})" >&2
+      cancel_jobs_verified $oids >&2 || echo "POSSIBLE ORPHAN NOT CANCELLED: check hf jobs ps for ${TAG}-${name}" >&2
+    else
+      echo "no job named ${TAG}-${name} is listed; nothing to cancel" >&2
+    fi
+    printf '%s\n' "$out" | sed 's/^/  | /' >&2
+    return 1
+  fi
   echo "$id"
 }
 
@@ -227,6 +259,7 @@ launch_vllm() { # sets VID; returns 1 on failure
   echo "vLLM job:    $VID (${VLLM_FLAVOR} \$${VLLM_RATE}/h)"
 }
 launch_trainer() {
+  build_train_cmd   # VID is known now when the vLLM job went first
   TID=$(launch trainer "${TRAIN_CMD[@]}") || TID=""
   [ -n "$TID" ] || return 1
   register_job "$TID" "${WHAT_PREFIX}: trainer (network group)" "$TRAINER_FLAVOR" "$TRAINER_RATE" "$TRAINER_MIN" "runs/${TAG}_trainer.log"
@@ -273,18 +306,22 @@ while :; do
     echo "SCHEDULING GUARD: still waiting after ${SCHED_MAX_MIN} min (trainer=$ts vllm=$vs); cancelling both so one job is not paid for while the other waits"; RC=3; break
   fi
   if [ "$ts" = ERROR ] || [ "$ts" = FAILED ]; then STOP="trainer stage $ts"; RC=1; break; fi
-  # Captured with $(...), not redirected on the hf call (see cancel_verified in job_watch.sh).
-  if [ -n "$TID" ] && logs_now="$(hf jobs logs "$TID" 2>/dev/null)"; then printf '%s\n' "$logs_now" | strip_ansi > "$LOG_FETCH"; fi
+  # Captured with $(...), not redirected on the hf call (see cancel_verified in job_watch.sh). A failed or timed-out fetch
+  # is unknown: it neither adds to nor resets the stale counters (W3).
+  FETCH_OK=0
+  if [ -n "$TID" ] && logs_now="$(hf jobs logs "$TID" 2>/dev/null)"; then printf '%s\n' "$logs_now" | strip_ansi > "$LOG_FETCH"; FETCH_OK=1; fi
   if [ -f "$LOG_FETCH" ]; then
     fault="$(trainer_fatal_line "$LOG_FETCH")"
     if [ -n "$fault" ]; then STOP="trainer fault line: ${fault:0:240}"; RC=1; break; fi
-    nl=$(wc -l < "$LOG_FETCH"); np=$(count_phase "$LOG_FETCH")
-    if [ "$nl" != "$LAST_LINES" ]; then LINE_STALE=0; LAST_LINES=$nl; else LINE_STALE=$((LINE_STALE+1)); fi
-    if [ "$np" != "$LAST_PHASE" ]; then PHASE_STALE=0; LAST_PHASE=$np; else PHASE_STALE=$((PHASE_STALE+1)); fi
-    if [ "$np" -gt 0 ]; then
-      [ "$PHASE_STALE" -lt "$PHASE_MAX_POLLS" ] || { STOP="no new PHASE line for ${STALL_MIN} min (last PHASE count $np)"; RC=1; break; }
-    else
-      [ "$LINE_STALE" -lt "$NOLINE_MAX_POLLS" ] || { STOP="no new log line for ${NOLINE_MIN} min before the first PHASE"; RC=1; break; }
+    if [ "$FETCH_OK" = 1 ]; then
+      nl=$(wc -l < "$LOG_FETCH"); np=$(count_phase "$LOG_FETCH")
+      if [ "$nl" != "$LAST_LINES" ]; then LINE_STALE=0; LAST_LINES=$nl; else LINE_STALE=$((LINE_STALE+1)); fi
+      if [ "$np" != "$LAST_PHASE" ]; then PHASE_STALE=0; LAST_PHASE=$np; else PHASE_STALE=$((PHASE_STALE+1)); fi
+      if [ "$np" -gt 0 ]; then
+        [ "$PHASE_STALE" -lt "$PHASE_MAX_POLLS" ] || { STOP="no new PHASE line for ${STALL_MIN} min (last PHASE count $np)"; RC=1; break; }
+      else
+        [ "$LINE_STALE" -lt "$NOLINE_MAX_POLLS" ] || { STOP="no new log line for ${NOLINE_MIN} min before the first PHASE"; RC=1; break; }
+      fi
     fi
   fi
   if job_terminal "$ts"; then [ "$ts" = COMPLETED ] || { STOP="trainer ended $ts"; RC=1; }; break; fi

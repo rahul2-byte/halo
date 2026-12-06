@@ -21,4 +21,28 @@ HEALTH_CMD="${HEALTH_CMD:-python3 -c 'import urllib.request; urllib.request.urlo
   COMPILE_ROLE=vllm bash "$HERE/compile_cache.sh" save || true
 ) >"${COMPILE_SAVE_LOG:-/tmp/sb_cache_save.log}" 2>&1 &
 
+# Dead-man switch (W2c): the server ends the job when the trainer is gone. The trainer's alias must resolve on the group
+# network; once it has resolved, five minutes without it end the server, and so does a trainer that never shows up in
+# 20 minutes. The loop runs in the background and kills this shell's PID, which exec then gives to vllm serve.
+WRAPPER_PID=$$
+(
+  seen=0; start=$SECONDS; down_since=""
+  while sleep "${DEADMAN_PERIOD_S:-60}"; do
+    if eval "${ALIAS_CMD:-python3 -c 'import socket; socket.gethostbyname(\"${HF_NETWORK_GROUP_PREFIX:-}trainer\")'}" >/dev/null 2>&1; then
+      seen=1; down_since=""
+      continue
+    fi
+    if [ "$seen" = 0 ]; then
+      [ $((SECONDS - start)) -ge "${DEADMAN_FIRST_S:-1200}" ] || continue
+      echo "dead-man: the trainer alias never resolved in 20 min; ending the server" >&2
+    else
+      [ -n "$down_since" ] || down_since=$SECONDS
+      [ $((SECONDS - down_since)) -ge "${DEADMAN_DOWN_S:-300}" ] || continue
+      echo "dead-man: the trainer alias has not resolved for 5 min; ending the server" >&2
+    fi
+    kill -TERM "$WRAPPER_PID" 2>/dev/null || true
+    exit 0
+  done
+) >>"${COMPILE_SAVE_LOG:-/tmp/sb_cache_save.log}" 2>&1 &
+
 exec vllm serve "$@"

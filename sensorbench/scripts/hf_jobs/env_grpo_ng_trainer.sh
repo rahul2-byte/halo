@@ -4,6 +4,16 @@
 # Order: the pre-GPU path (pre_gpu.sh, shared with the CPU preflight: data, sci libs, Halo overlay, in-image guard,
 # config check, data lock-down), then wait for vLLM, then train.
 set -euo pipefail
+# Dead-man switch (W2c): however this job ends, a known vLLM job is cancelled, so a dead launcher cannot leave the server
+# running. VLLM_JOB_ID is set by the launcher when the vLLM job went first; otherwise the vLLM job's own alias watchdog
+# (vllm_serve_job.sh) ends it. `hf` is in this image (pre_gpu.sh downloads with it).
+cancel_vllm_on_exit() {
+  [ -n "${VLLM_JOB_ID:-}" ] || return 0
+  echo "trainer exit: cancelling the vLLM job $VLLM_JOB_ID" >&2
+  timeout 30 hf jobs cancel "$VLLM_JOB_ID" >/dev/null 2>&1 \
+    || echo "trainer exit: cancel of $VLLM_JOB_ID failed; the vLLM job's own watchdog ends it" >&2
+}
+trap cancel_vllm_on_exit EXIT
 CFG="${1:?config}"; shift || true
 VLLM_HOST="${HF_NETWORK_GROUP_PREFIX:?not in a network group}vllm"
 WAIT_MAX_S="${VLLM_WAIT_MAX_S:-900}"   # 15 min

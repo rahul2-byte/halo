@@ -8,7 +8,9 @@ export IMAGE="${IMAGE:-$(python3 "$HERE/images.py" resolve trainer h200)}"
 # The token's own account (whoami) is rahulsingh22; rahul2-byte is not writable with it. Override with SB_NS.
 export SB_NS="${SB_NS:-rahulsingh22}"
 export CODE_REPO="${CODE_REPO:-$SB_NS/sensorbench-code}"
-hf() { uvx --from "huggingface_hub>=1.8.0" hf "$@"; }
+# Every hf call is bounded: HF_TIMEOUT seconds (default 60; a cancel passes 30). A timeout returns non-zero, which the
+# callers treat as ERR (job_stage) or as a failed call. timeout kills the whole process group, uvx's child included.
+hf() { timeout "${HF_TIMEOUT:-60}" uvx --from "huggingface_hub>=1.8.0" hf "$@"; }
 # Refuse a launch whose max cost (USD) could push HF Jobs past 80% of its credit (sensorbench/spend_guard.py).
 spend_guard_check() { PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -m sensorbench.spend_guard check "HF Jobs" "$1"; }
 

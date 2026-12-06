@@ -36,6 +36,9 @@ with open(d / "calls.jsonl", "a") as f:
 if argv[:2] == ["jobs", "run"]:
     name = argv[argv.index("--name") + 1]
     role = "trainer" if name.endswith("-trainer") else "vllm"
+    if role == "trainer" and os.environ.get("STUB_RUN_NOID") == "1":
+        print("Job started")  # no id= line: the launcher must find the job by its name (W4)
+        sys.exit(0)
     if role == "vllm" and os.environ.get("STUB_PIN_VLLM") == "1":
         print("Error: flavor not available where network group is located")
         sys.exit(1)
@@ -69,15 +72,20 @@ elif argv[:2] == ["jobs", "cancel"]:
     print("cancel requested")
 elif argv[:2] == ["jobs", "logs"]:
     role = (d / "roles" / argv[2]).read_text()
+    lc_path = d / "counts" / (argv[2] + ".logs")
+    lc = int(lc_path.read_text()) if lc_path.exists() else 0
+    lc_path.write_text(str(lc + 1))
+    fail_after = os.environ.get("STUB_LOGS_FAIL_AFTER")
+    if fail_after is not None and lc >= int(fail_after):
+        sys.exit(1)  # a failed fetch (W3)
     logdir = os.environ.get("STUB_" + role.upper() + "_LOGDIR")
     if not logdir:
         print("log text for " + argv[2])
     else:  # like hf jobs logs: the whole log so far. Fetch k returns files 1..k+1 (the last file repeats)
         files = sorted(pathlib.Path(logdir).glob("*.txt"), key=lambda p: int(p.stem))
-        lc_path = d / "counts" / (argv[2] + ".logs")
-        lc = int(lc_path.read_text()) if lc_path.exists() else 0
-        lc_path.write_text(str(lc + 1))
         sys.stdout.write("".join(f.read_text() for f in files[:min(lc + 1, len(files))]))
+elif argv[:2] == ["jobs", "ps"]:  # the launcher's search for an id-less run (W4)
+    print(os.environ.get("STUB_PS_OUT", ""))
 else:
     sys.exit(2)
 '''
@@ -168,7 +176,8 @@ def test_dry_run_accepts_smoke_config_with_no_fallback_and_warns_on_trainer_time
     assert r.returncode == 0, r.stderr
     assert "DRY RUN, nothing launched" in r.stdout
     assert "vLLM fallbacks if refused (trainer-first only): none" in r.stdout
-    assert "WARN: max_steps=5" in r.stderr  # 5 x 750 s + 20 min > TRAINER_MIN 60
+    # The timeout is sized from the steps (W2d): 5 x 750 s + 20 min start-up + 10 min = 92 min, and vLLM gets 5 more.
+    assert "TIMEOUT: trainer 92 min" in r.stderr and "TIMEOUT: vLLM 97 min" in r.stderr, r.stderr
     assert calls(env_dir) == []
 
 
@@ -387,7 +396,7 @@ def test_cancel_that_does_not_take_is_retried_until_verified(env_dir):
     assert r.returncode == 1, r.stdout + r.stderr
     tid = role_id(env_dir, "trainer")
     assert sum(1 for c in calls(env_dir) if c[:2] == ["jobs", "cancel"] and c[2] == tid) == 2
-    assert f"cancel verified: {tid} stage=CANCELED (attempt 2)" in r.stdout, r.stdout
+    assert f"cancel verified: {tid} stage=CANCELED (round 2)" in r.stdout, r.stdout
 
 
 def test_cancel_never_verified_exits_nonzero_and_says_unverified(env_dir):
@@ -465,3 +474,34 @@ def test_trainer_job_carries_its_compile_cache_key_parts(env_dir):
     assert "halo@sha256:828187917641e74394a435d907de31fb69a8d3d579dc8cf974fc009e16f4040c" in trainer
     for needle in ("COMPILE_ROLE=trainer", "GPU_FLAVOR=rtx-pro-6000", "MODEL_ARCH=qwen3_5_4b", "COMPILE_CACHE_BASE=/workspace/cache"):
         assert needle in trainer, needle
+
+
+# ---- hardening (review 4): W2b systemd warning, W3 failed fetch, W4 id-less run ----------------------------------------
+
+def test_launcher_warns_when_not_under_systemd(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
+    assert "WARNING: not under systemd-run" in r.stderr, r.stderr
+    r2 = run_launcher(env_dir, [SMOKE], DRY_RUN="1", INVOCATION_ID="abc123")
+    assert "not under systemd-run" not in r2.stderr, r2.stderr
+
+
+def test_a_failed_log_fetch_is_not_a_stalled_log(env_dir):
+    # Two good fetches, then every fetch fails for the rest of a healthy 40-poll run. Failed fetches are unknown, so no
+    # PHASE stall may be reported; the run completes.
+    logs = [PHASE_LINE.format(s=1)]
+    stages = ",".join(["RUNNING"] * 40 + ["COMPLETED"])
+    r = run_launcher(env_dir, [SMOKE], timeout=60, STUB_LOGS_FAIL_AFTER="2", STUB_TRAINER_STAGES=stages,
+                     **watch_env(env_dir, logs))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "WATCH STOP" not in r.stdout, r.stdout
+
+
+def test_an_id_less_run_is_found_by_name_and_cancelled_before_anything_else(env_dir):
+    orphan = "0000000000000000000000ff"
+    r = run_launcher(env_dir, [SMOKE], timeout=60, STUB_RUN_NOID="1",
+                     STUB_PS_OUT=f"{orphan}  rtx-pro-6000  Running  g1_env_grpo_smoke-trainer  a few minutes ago")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "no job id in the output" in r.stderr, r.stderr
+    assert f"POSSIBLE ORPHAN: cancelling {orphan}" in r.stderr, r.stderr
+    assert orphan in cancelled_ids(env_dir)
+    assert len(cancelled_ids(env_dir)) == 2  # the orphan and the vLLM job the launcher already started
