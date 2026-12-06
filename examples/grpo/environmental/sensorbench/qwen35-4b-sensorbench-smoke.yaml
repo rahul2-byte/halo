@@ -27,6 +27,16 @@ use_peft: true
 # a per-episode deadline (engine-serving seconds; a straggler is cancelled, not waited for), and an HTTP timeout for one
 # 8192-token turn: at ~133 tok/s single-stream that is ~62 s, so 150 s leaves room for queueing. episode_timeout 420 is
 # under 80% of the trainer's 60-min NCCL watchdog (env_grpo_ng_trainer.sh sets DIST_NCCL_TIMEOUT_MINUTES=60).
+# Step-speed levers (runs/rl_speed/trainer_levers.md). Chunked log-probs run each row through its own trimmed forward, so
+# the batch's padding (every row at the longest width) is no longer computed; a speed change, not a math change.
+use_chunked_grpo_logprobs: true
+# beta 0: no KL term, so the frozen reference model is never built and its logprob pass is skipped (step_batch.py
+# _compute_ref_logps returns None). Following DAPO (Yu et al. 2025, arXiv:2503.14476), which drops the KL.
+beta: 0.0
+# The importance weight comes from the loss forward's own log-probs, not a separate no-grad pass over the round's rows
+# (removes that pass; values differ only by forward noise). Accepted for this config: no score centering, no
+# balance_token_mass, num_iterations 1, aligned accumulation (32 = 32 rows per step), routing_replay none.
+loss_forward_importance_weights: true
 enable_prefetch: true
 prefetch_depth: 1
 episode_timeout: 420
@@ -98,7 +108,6 @@ rollout_thinking: true                 # Qwen3.5 hybrid thinking, as the eval
 num_generations: 4
 max_steps: 5
 seed: 42
-beta: 0.01
 epsilon: 0.2
 scale_rewards: batch
 per_device_train_batch_size: 1         # micro-batch 1 (LoRA + checkpointing fits the 95 GB card)

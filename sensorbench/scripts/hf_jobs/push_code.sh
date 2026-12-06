@@ -9,6 +9,23 @@ for d in sensorbench examples/grpo/environmental/sensorbench examples/sft/sensor
 done
 # Halo's torch gated backward module: the only Halo file a job takes (patch_torch_gated_backward.py applies it).
 mkdir -p "$STAGE/halo/kernels" && cp halo/kernels/gated_delta_backward.py "$STAGE/halo/kernels/"
+# Halo files our speed/logging changes need on top of the image's Halo 1.3.0. Each one ships with the git blob sha of its
+# v1.3.0 version ("-" for a new file); the job (halo_overlay.py, run by env_grpo_ng_trainer.sh) aborts unless the image's copy
+# hashes to that sha, so these files never land on a different Halo.
+HALO_OVERLAY=(
+  halo/callbacks/phase_timer_callback.py
+  halo/diagnostics/phase_events.py
+  halo/diagnostics/phase_timers.py
+  halo/trainers/grpo/environmental/step_batch.py
+  halo/trainers/grpo/phase_timing.py
+  halo/environments/rollouts/episode_loop.py
+)
+: > "$STAGE/halo_overlay.tsv"
+for f in "${HALO_OVERLAY[@]}"; do
+  mkdir -p "$STAGE/$(dirname "$f")" && cp "$f" "$STAGE/$f"
+  base="$(git rev-parse --verify -q "v1.3.0:$f" || true)"; [ -n "$base" ] || base="-"
+  printf '%s\t%s\n' "$f" "$base" >> "$STAGE/halo_overlay.tsv"
+done
 # Halo's vLLM-server build files (not in the trainer image): used by vllm_env.sh to build the rollout server in-job.
 mkdir -p "$STAGE/docker" && cp -r docker/vllm "$STAGE/docker/" && cp docker/engine_source_patch.py docker/nccl_pin.py "$STAGE/docker/" && cp uv.lock "$STAGE/"
 find "$STAGE" \( -name __pycache__ -o -name .pytest_cache -o -name data -o -name checkpoints -o -name .git -o -name '.env*' \) -prune -exec rm -rf {} +
