@@ -4,6 +4,9 @@ Launched by eval_modal.sh (do not run by hand). Config comes from env vars read 
   MODEL, EVAL_ARGS (shell-quoted string), GPU (L40S|A100-80GB|H100), TIMEOUT_MIN (required),
   LORA_ADAPTERS, EVAL_VARIANTS, SKIP_BASE, RUN_MODELS, ITEMS_TAR, DATA_REPO, EVAL_DEADLINE_S, CODE_REPO,
   VLLM_REASONING_PARSER, VLLM_TOOL_PARSER, VLLM_SERVE_EXTRA, VLLM_MAX_MODEL_LEN, GPU_UTIL (model-specific serve settings).
+  EVAL_SAFETY_MARGIN_S (default 240): the eval stops this long before Modal's timeout. EVAL_UPLOAD_EVERY_S (unset = off):
+  upload the partial run dir this often. Both are read in the container.
+  Speed knobs already in eval.sh: --offset K, --n N (sharding), --concurrency C; GPU=H100 selects the H100.
 HF_TOKEN is passed to the function as a call argument over Modal's encrypted channel (never written to disk or printed).
 The container stdout is the log; the RESULT_JSON / SWEEP_RESULT_JSON line is also returned and printed locally.
 """
@@ -47,6 +50,14 @@ app = modal.App("sb-eval", image=image)
 # Persistent cache: base model weights (HF hub cache) + LoRA adapters (LORA_DIR) survive across runs.
 CACHE = "/cache"
 hf_cache = modal.Volume.from_name("sensorbench-hf-cache", create_if_missing=True)
+# vLLM torch.compile cache + inductor cache, kept per GPU type so a cache built on one card is never read on another.
+# Not TRITON_CACHE_DIR: setting it next to vLLM's AOT compile cache broke cubin restore (rl_speed/research.md).
+VCACHE = "/vcache"
+vllm_cache = modal.Volume.from_name("sensorbench-vllm-cache", create_if_missing=True)
+MODAL_TIMEOUT_S = max(TIMEOUT_MIN, 1) * 60
+# Modal's timeout counts from container start; the eval deadline is derived from this moment (eval.sh reads it through
+# sensorbench/eval/deadline.py, so the deadline cannot outlive the container).
+_CONTAINER_START = time.time()
 
 # Parallel prefetch of base model + adapters into the volume (runs on the eval venv; no-op for files already cached).
 PREFETCH = r'''
@@ -72,22 +83,50 @@ set -uo pipefail
 : "${HF_TOKEN:?HF_TOKEN missing}"
 VLLM_PY="$(head -1 /usr/local/bin/vllm | sed "s/^#!//")"; [ -x "$VLLM_PY" ] || VLLM_PY=python3
 EVAL_PY=/work/evalenv/bin/python
-trap '[ -f /work/sb/sensorbench/scripts/hf_jobs/upload_run.py ] && "$EVAL_PY" /work/sb/sensorbench/scripts/hf_jobs/upload_run.py /tmp/sb_eval_out "$@" || true' EXIT
+UPLOAD=/work/sb/sensorbench/scripts/hf_jobs/upload_run.py
+# Upload what exists so far. Runs on exit (also on TERM/INT, which the trap turns into an exit) and, when
+# EVAL_UPLOAD_EVERY_S is set, periodically, so a kill loses at most the episodes still in flight.
+upload_out() { [ -f "$UPLOAD" ] && timeout 240 "$EVAL_PY" "$UPLOAD" /tmp/sb_eval_out "$@" || true; }
+UPLOAD_LOOP_PID=""
+on_exit() { [ -n "$UPLOAD_LOOP_PID" ] && kill "$UPLOAD_LOOP_PID" 2>/dev/null; upload_out "$@"; }
+trap 'on_exit "$@"' EXIT
+trap 'exit 143' TERM INT HUP
 echo "sandbox-probe: uid=$(id -u) bwrap=$(command -v bwrap || echo none)"
 "$VLLM_PY" -c "import vllm; print('vllm', vllm.__version__, '(image python, untouched)')"
 "$EVAL_PY" -c "import os; from huggingface_hub import snapshot_download as d; d(repo_id=os.environ['CODE_REPO'], repo_type='dataset', local_dir='/work/sb')"
 export PYTHON="$EVAL_PY" PYTHONPATH="/work/sb:${PYTHONPATH:-}"
 cd /work/sb
+: "${CONTAINER_START_EPOCH:?set by the Modal wrapper}" "${MODAL_TIMEOUT_S:?set by the Modal wrapper}"
+CAP_S="${EVAL_DEADLINE_S:-}"   # an explicit EVAL_DEADLINE_S can only lower the derived deadline
+CAP_ARG=(); [ -n "$CAP_S" ] && CAP_ARG=(--cap-s "$CAP_S")
+EVAL_DEADLINE_S="$("$EVAL_PY" -m sensorbench.eval.deadline --container-start "$CONTAINER_START_EPOCH" \
+  --timeout-s "$MODAL_TIMEOUT_S" --margin-s "${EVAL_SAFETY_MARGIN_S:-240}" ${CAP_ARG[@]+"${CAP_ARG[@]}"})"
+export EVAL_DEADLINE_S
+echo "[modal] eval deadline ${EVAL_DEADLINE_S}s from now (Modal timeout ${MODAL_TIMEOUT_S}s from container start, margin ${EVAL_SAFETY_MARGIN_S:-240}s)"
+if [ -n "${EVAL_UPLOAD_EVERY_S:-}" ]; then
+  ( while sleep "$EVAL_UPLOAD_EVERY_S"; do upload_out "$@"; done ) &
+  UPLOAD_LOOP_PID=$!
+fi
 bash sensorbench/scripts/eval.sh "$@"
 '''
 
 
-@app.function(volumes={CACHE: hf_cache}, gpu=GPU, timeout=max(TIMEOUT_MIN, 1) * 60, cpu=8, memory=65536)
+def _commit(vol: modal.Volume, what: str) -> None:
+    # A failed commit only costs the next boot its warm cache; it must not fail the eval.
+    try:
+        vol.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[modal] {what} commit failed: {type(exc).__name__}: {exc}", flush=True)
+
+
+@app.function(volumes={CACHE: hf_cache, VCACHE: vllm_cache}, gpu=GPU, timeout=MODAL_TIMEOUT_S, cpu=8, memory=65536)
 def run_eval(model: str, eval_args: list[str], env: dict) -> dict:
     t0 = time.time()
     full_env = {**os.environ, **env, "HF_HOME": f"{CACHE}/hf", "HF_HUB_CACHE": f"{CACHE}/hf/hub", "LORA_DIR": f"{CACHE}/sb_lora",
                 "HF_HUB_DISABLE_XET": "1", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HUB_DOWNLOAD_TIMEOUT": "60",
-                "VLLM_ENGINE_READY_TIMEOUT_S": "1800"}
+                "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
+                "VLLM_CACHE_ROOT": f"{VCACHE}/{GPU}/vllm", "TORCHINDUCTOR_CACHE_DIR": f"{VCACHE}/{GPU}/inductor",
+                "CONTAINER_START_EPOCH": repr(_CONTAINER_START), "MODAL_TIMEOUT_S": str(MODAL_TIMEOUT_S)}
     print(f"[modal] container start; prefetching model + adapters into volume {CACHE}", flush=True)
     pf = subprocess.run(["/work/evalenv/bin/python", "-c", PREFETCH, model], env=full_env)
     hf_cache.commit()
@@ -97,11 +136,16 @@ def run_eval(model: str, eval_args: list[str], env: dict) -> dict:
     cmd = ["bash", "-c", RUN, "eval_job", model, "--out", "/tmp/sb_eval_out", *eval_args]
     p = subprocess.Popen(cmd, env=full_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     result = ""
-    for line in p.stdout:
-        print(line, end="", flush=True)
-        if re.match(r"(SWEEP_)?RESULT_JSON:", line):
-            result = line.strip()
-    return {"rc": p.wait(), "result": result}
+    try:
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            if line.startswith("[eval.sh] vLLM healthy"):  # the compile cache is complete once the engine is up
+                _commit(vllm_cache, "vLLM cache")
+            if re.match(r"(SWEEP_)?RESULT_JSON:", line):
+                result = line.strip()
+        return {"rc": p.wait(), "result": result}
+    finally:
+        _commit(vllm_cache, "vLLM cache")
 
 
 @app.local_entrypoint()
@@ -111,7 +155,7 @@ def main():
     env = {"HF_TOKEN": os.environ["HF_TOKEN"], "CODE_REPO": os.environ.get("CODE_REPO", "rahulsingh22/sensorbench-code")}
     for k in ("LORA_ADAPTERS", "EVAL_VARIANTS", "SKIP_BASE", "RUN_MODELS", "ITEMS_TAR", "DATA_REPO", "EVAL_DEADLINE_S",
               "VLLM_REASONING_PARSER", "VLLM_TOOL_PARSER", "VLLM_SERVE_EXTRA", "SB_KEEP_REASONING", "VLLM_MAX_MODEL_LEN",
-              "GPU_UTIL", "VLLM_SPECULATIVE_CONFIG"):
+              "GPU_UTIL", "VLLM_SPECULATIVE_CONFIG", "EVAL_UPLOAD_EVERY_S", "EVAL_SAFETY_MARGIN_S"):
         if os.environ.get(k):
             env[k] = os.environ[k]
     if env.get("ITEMS_TAR") and "DATA_REPO" not in env:

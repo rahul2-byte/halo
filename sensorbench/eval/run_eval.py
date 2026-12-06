@@ -21,6 +21,8 @@ from typing import Any
 
 from sensorbench import prompts
 from sensorbench.env import run_episode, turn_list
+from sensorbench.eval.vllm_metrics import start_poller
+from sensorbench.grader import episode_stats
 from sensorbench.sandbox import SandboxInfraError, harden_paths, make_sandbox
 
 DEFAULT_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}
@@ -37,6 +39,37 @@ def reasoning_tokens_of(resp: Any) -> int:
 
 class ContextOverflow(Exception):
     """Prompt no longer fits the model's context: a wrong answer (episode never finished), not an infra failure."""
+
+
+RETRY_BACKOFF_S = 1.5  # sleep after attempt k is RETRY_BACKOFF_S * k
+# openai SDK transient error classes, matched by name so this module does not need openai to import
+RETRYABLE_ERROR_NAMES = ("APIConnectionError", "APITimeoutError", "InternalServerError")
+
+
+def is_context_overflow(exc: BaseException) -> bool:
+    """A 400 saying the prompt exceeds the context length (the episode is scored as a wrong answer)."""
+    text = str(exc).lower()
+    return getattr(exc, "status_code", None) == 400 and (
+        ("context" in text and ("length" in text or "token" in text))
+        or ("maximum" in text and "length" in text))
+
+
+def is_retryable(exc: BaseException) -> bool:
+    """Transient API failure worth another attempt: connection errors, timeouts and 5xx. Everything else (4xx,
+    context overflow, programming errors) fails the episode at once."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    if any(c.__name__ in RETRYABLE_ERROR_NAMES for c in type(exc).__mro__):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and status >= 500
+
+
+def attempted_stats(messages: list[dict]) -> dict[str, Any]:
+    """Tool-call and error counts of the messages a failed episode had already sent. An API or sandbox failure
+    mid-episode keeps the calls made before it, so they must not be reset to zero."""
+    stats = episode_stats(messages)
+    return {"n_tool_calls": stats["n_tool_calls"], "n_errors": stats["n_errors"], "format_ok": False}
 
 
 def heldout_templates(split: str | None = None) -> set[str]:
@@ -202,14 +235,18 @@ def format_table(summary: dict) -> str:
 # --------------------------------------------------------------------------------------------------------------
 async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, loop) -> tuple[dict, list[dict]]:
     sampling = {"temperature": args.temperature, "top_p": args.top_p, "max_tokens": args.max_tokens}
-    state = {"tokens": 0, "reasoning_tokens": 0, "last": [], "finish": [], "reasoning": []}
+    state = {"tokens": 0, "reasoning_tokens": 0, "last": [], "finish": [], "reasoning": [],
+             "replies": 0, "retries": 0, "api_s": 0.0}
     system_prompt = prompts.PROMPT_VARIANTS[getattr(args, "prompt_variant", "default")]
     reminder = getattr(args, "turn_reminder", False)
     force_final = getattr(args, "final_answer_on_limit", False)
+    t_episode = time.monotonic()
 
     async def call_model(messages, tools):
-        last_exc = None
+        # The SDK's own retries are off (max_retries=0) so every attempt is counted here. Only transient failures
+        # are retried (is_retryable); a context-length 400 is a wrong answer and is never retried.
         for attempt in range(args.retries + 1):
+            t_call = time.monotonic()
             try:
                 kw = {"tools": tools} if tools else {}
                 thinking = getattr(args, "enable_thinking", None)
@@ -225,17 +262,18 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
                 state["reasoning"].append(rtok)
                 state["finish"].append(getattr(resp.choices[0], "finish_reason", None))
                 out = assistant_to_dict(resp.choices[0].message, keep_reasoning=getattr(args, "keep_reasoning", False))
+                state["replies"] += 1
                 # per-reply counts for the per-turn records (run_episode reads them; they never enter the transcript)
                 return {**out, "completion_tokens": ctok, "reasoning_tokens": rtok}
             except Exception as exc:  # noqa: BLE001
-                text = str(exc).lower()
-                if getattr(exc, "status_code", None) == 400 and (
-                        ("context" in text and ("length" in text or "token" in text))
-                        or ("maximum" in text and "length" in text)):
+                if is_context_overflow(exc):
                     raise ContextOverflow(str(exc)) from exc
-                last_exc = exc
-                await asyncio.sleep(1.5 * (attempt + 1))
-        raise last_exc  # type: ignore[misc]
+                if not is_retryable(exc) or attempt >= args.retries:
+                    raise
+                state["retries"] += 1
+                await asyncio.sleep(RETRY_BACKOFF_S * (attempt + 1))
+            finally:
+                state["api_s"] += time.monotonic() - t_call
 
     def policy(messages, tools):  # runs in a worker thread; bridges to the async client
         if reminder:
@@ -254,13 +292,13 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         forced = any(t["forced_final"] for t in turns)
     except ContextOverflow as exc:
         messages, objective, completed, err = state["last"], 0.0, False, f"context_overflow: {exc}"[:300]
-        stats = {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
+        stats = attempted_stats(state["last"])
     except SandboxInfraError as exc:
         failure, err = "sandbox", str(exc)[:300]
-        messages, objective, completed, stats = state["last"], 0.0, False, {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
+        messages, objective, completed, stats = state["last"], 0.0, False, attempted_stats(state["last"])
     except Exception as exc:  # noqa: BLE001  API/other failure after retries
         failure, err = "api", f"{type(exc).__name__}: {exc}"[:300]
-        messages, objective, completed, stats = state["last"], 0.0, False, {"n_tool_calls": 0, "n_errors": 0, "format_ok": False}
+        messages, objective, completed, stats = state["last"], 0.0, False, attempted_stats(state["last"])
     turn_scores = [float(t["objective"]) for t in turns] or [0.0] * len(turn_list(item))
     rec = {
         "id": item["id"], "seed": seed, "template": item.get("template"), "family": item.get("family"),
@@ -269,7 +307,8 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         "n_tool_calls": stats.get("n_tool_calls", 0), "n_errors": stats.get("n_errors", 0),
         "completion_tokens": state["tokens"], "reasoning_tokens": state["reasoning_tokens"], "failure": failure, "error": err,
         "forced_final": forced, "turn_scores": turn_scores, "session_correct": all(s >= 1.0 for s in turn_scores),
-        "turns": turns,
+        "turns": turns, "replies": state["replies"], "retries": state["retries"],
+        "wall_s": round(time.monotonic() - t_episode, 3), "api_s": round(state["api_s"], 3),
     }
     if reminder:
         messages = add_turn_reminders(messages, args.max_turns, force_final)
@@ -284,7 +323,9 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
     return rec, [traj]
 
 
-async def run_all(args, items: list[dict], sandbox) -> tuple[list[dict], list[dict]]:
+async def run_all(args, items: list[dict], sandbox, on_done=None) -> tuple[list[dict], list[dict]]:
+    """Run every (seed, item) episode. ``on_done(rec, trajs)`` is called as each episode finishes (not at the end),
+    so a killed run keeps every finished episode."""
     from openai import AsyncOpenAI
 
     client = AsyncOpenAI(base_url=args.base_url, api_key=os.environ.get("OPENAI_API_KEY", "EMPTY"), max_retries=0)
@@ -309,10 +350,16 @@ async def run_all(args, items: list[dict], sandbox) -> tuple[list[dict], list[di
                 state["deadline_hit"] = True
                 return None  # in flight at the deadline: dropped
         done["n"] += 1
-        if out[0]["failure"] == "api":
+        rec = out[0]
+        if rec["failure"] == "api":
             state["api_fail"] += 1
         if done["n"] >= min(10, total) and state["api_fail"] == done["n"]:
             state["abort"] = True  # every episode so far died at the API: the server is dead, stop spending time
+        if on_done is not None:
+            on_done(*out)
+        print(f"[ep] {rec['id']} seed={rec['seed']} wall_s={rec['wall_s']:.1f} replies={rec['replies']} "
+              f"tool_calls={rec['n_tool_calls']} tokens={rec['completion_tokens']} retries={rec['retries']} "
+              f"objective={rec['objective']:.0f} failure={rec['failure'] or '-'}", flush=True)
         if done["n"] % 10 == 0 or done["n"] == total:
             print(f"[eval] {done['n']}/{total} episodes, {time.time()-t0:.0f}s", flush=True)
         return out
@@ -344,6 +391,22 @@ def sandbox_selfcheck(sandbox, items: list[dict], data_root) -> tuple[bool, str]
         return False, f"{type(exc).__name__}: {exc} ({time.time()-t0:.1f}s)"
     ok = res.ok and "(" in res.stdout and (name is None or name in res.stdout)
     return ok, f"{res.render()!r} rc={res.returncode} timed_out={res.timed_out} ({time.time()-t0:.1f}s)"
+
+
+class TrajectorySink:
+    """Appends each finished episode's trajectories to trajectories.jsonl and flushes, so a kill keeps every episode
+    that finished before it. Call it as ``on_done``; ``close`` at the end of the run."""
+
+    def __init__(self, path: Path):
+        self._f = path.open("w")
+
+    def __call__(self, rec: dict, trajs: list[dict]) -> None:
+        for t in trajs:
+            self._f.write(json.dumps(t, default=str) + "\n")
+        self._f.flush()
+
+    def close(self) -> None:
+        self._f.close()
 
 
 def load_items(path: Path, n: int | None, offset: int = 0, templates: set[str] | None = None,
@@ -389,7 +452,10 @@ def main(argv=None) -> dict:
     ap.add_argument("--temperature", type=float, default=DEFAULT_SAMPLING["temperature"])
     ap.add_argument("--top_p", type=float, default=DEFAULT_SAMPLING["top_p"])
     ap.add_argument("--max_tokens", type=int, default=DEFAULT_SAMPLING["max_tokens"])
-    ap.add_argument("--retries", type=int, default=2)
+    ap.add_argument("--retries", type=int, default=2, help="extra attempts per model call on connection errors, timeouts "
+                    "and 5xx (never on a context-length 400)")
+    ap.add_argument("--metrics_every_s", type=float, default=30.0,
+                    help="poll the vLLM /metrics endpoint this often and log queue, KV, token rates (0 disables)")
     ap.add_argument("--request_timeout", type=float, default=300)
     ap.add_argument("--deadline_s", type=float, default=6600, help="stop starting/continuing episodes after this many "
                     "seconds and write partial results (competition cap is 2 h = 7200 s); 0 disables")
@@ -420,8 +486,17 @@ def main(argv=None) -> dict:
         print("[eval] aborting before any model request: the sandbox is broken", file=sys.stderr, flush=True)
         sys.exit(3)
 
-    records, trajs = asyncio.run(run_all(args, items, sandbox))
-    sandbox.close()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    sink = TrajectorySink(out / "trajectories.jsonl")
+    stop_metrics = start_poller(args.base_url, args.metrics_every_s) if args.metrics_every_s > 0 else None
+    try:
+        records, _ = asyncio.run(run_all(args, items, sandbox, on_done=sink))
+    finally:
+        if stop_metrics is not None:
+            stop_metrics.set()
+        sink.close()
+        sandbox.close()
     status = dict(getattr(run_all, "status", {}))
 
     summary = aggregate(records, heldout_templates(args.split))
@@ -434,13 +509,8 @@ def main(argv=None) -> dict:
                   "max_tokens": args.max_tokens, "prompt_variant": args.prompt_variant, "turn_reminder": args.turn_reminder,
                   "final_answer_on_limit": args.final_answer_on_limit, "sandbox_backend": backend, "stateful_sandbox": args.stateful_sandbox, "sci_libs": args.sci_libs, "concurrency": args.concurrency,
                   "deadline_s": args.deadline_s, "system_prompt_sha": hashlib.sha256(prompts.PROMPT_VARIANTS[args.prompt_variant].encode()).hexdigest()[:12]}
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     result = {"conditions": conditions, "summary": summary, "status": status}
     (out / "result.json").write_text(json.dumps(result, indent=2, default=str))
-    with open(out / "trajectories.jsonl", "w") as f:
-        for t in trajs:
-            f.write(json.dumps(t, default=str) + "\n")
     print(format_table(summary))
     print(f"[eval] wrote {out/'result.json'} and trajectories.jsonl")
     if not status["ok"]:
