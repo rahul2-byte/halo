@@ -1,0 +1,271 @@
+"""Stability rules: config refusals, window checks, the watch on the real RL logs, and the launcher's stop path.
+
+The replays read runs/q35_rl_c1_trainer.log (stable, 60 steps) and runs/q35_rl_c2_trainer.log (collapsed) in the outer
+white/ folder. The launcher stop path runs env_grpo_ng.sh on a temp repo tree with the stub `hf` of
+test_launcher_env_grpo_ng.py: no network, no paid job.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parents[0].parent  # halo-private
+SCRIPTS = ROOT / "sensorbench/scripts"
+HF_JOBS = SCRIPTS / "hf_jobs"
+WHITE_RUNS = ROOT.parent / "runs"
+C1_LOG = WHITE_RUNS / "q35_rl_c1_trainer.log"
+C2_LOG = WHITE_RUNS / "q35_rl_c2_trainer.log"
+C2_YAML = ROOT / "examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-rl-c2.yaml"
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(TESTS))
+
+import stability_rules as sr  # noqa: E402
+import test_launcher_env_grpo_ng as L  # noqa: E402
+
+MODULES = list(sr.REQUIRED_MODULES)
+
+
+def good_cfg(**over):
+    cfg = {"use_peft": True, "beta": 0.01, "loss_forward_importance_weights": False, "learning_rate": 5e-6,
+           "save_steps": 3, "lora_r": 64, "lora_alpha": 128, "lora_target_modules": MODULES,
+           "isr_geo_band_min": 0.5}
+    cfg.update(over)
+    return cfg
+
+
+def steps_of(path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return sr.parse_metric_dicts(text), text
+
+
+def windows(steps):
+    by = dict(steps)
+    base = sr.baseline_from_steps([by[1], by[2], by[3]])
+    for c in range(sr.CHECK_EVERY, max(by) + 1, sr.CHECK_EVERY):
+        if all(s in by for s in (c - 2, c - 1, c)):
+            yield c, sr.check_window([by[c - 2], by[c - 1], by[c]], base)
+
+
+def test_parse_numbers_steps_from_phase_lines_and_ignores_progress_escapes():
+    text = ("\x1b[A  1/3 [00:01<00:02]\n"
+            "PHASE step=1 name=sync\n"
+            "PHASE step=2 name=sync\n\x1b[A{'loss': '0.1', 'entropy': '0.2'}\n"
+            "PHASE step=3 name=sync\n{'loss': '0.3', 'entropy': '0.4'}\n")
+    got = sr.parse_metric_dicts(text)
+    assert [s for s, _ in got] == [1, 2]
+    assert got[1][1]["entropy"] == "0.4"
+
+
+def test_replay_c1_stable_run_never_stops_at_any_checkpoint():
+    assert C1_LOG.exists(), f"missing replay log {C1_LOG}"
+    steps, _ = steps_of(C1_LOG)
+    assert [s for s, _ in steps] == list(range(1, 61)), "c1 must parse as steps 1-60"
+    hits = [(c, r) for c, r in windows(steps) if r]
+    assert hits == [], f"false stop on the stable c1 run: {hits}"
+
+
+def test_replay_c2_collapse_stops_by_step_15_before_step_20():
+    assert C2_LOG.exists(), f"missing replay log {C2_LOG}"
+    steps, _ = steps_of(C2_LOG)
+    assert [s for s, _ in steps] == list(range(1, 21))
+    first = next(c for c, r in windows(steps) if r)
+    assert first <= 15, f"c2 must trigger by step 15, first trigger {first}"
+    assert first < 20
+    reasons = dict(windows(steps))[15]
+    assert any(r.startswith("entropy mean") for r in reasons), reasons
+
+
+def test_watch_cli_writes_stop_record_with_step_reasons_and_checkpoint(tmp_path):
+    state, out = tmp_path / "s.json", tmp_path / "stab.json"
+    r = subprocess.run([sys.executable, str(SCRIPTS / "stability_rules.py"), "watch", "--log", str(C2_LOG),
+                        "--state", str(state), "--out", str(out)], capture_output=True, text=True)
+    assert r.returncode == 3, r.stdout + r.stderr
+    assert "STABILITY STOP at step" in r.stdout
+    rec = json.loads(out.read_text())
+    assert rec["step"] <= 15 and rec["reasons"]
+    assert rec["last_checkpoint_saved_step"] == 20
+    assert rec["hub_push_verified"] is False  # no push line in the log: the record never claims a verified push
+
+
+def test_watch_on_stable_run_is_quiet_and_exit_zero(tmp_path):
+    r = subprocess.run([sys.executable, str(SCRIPTS / "stability_rules.py"), "watch", "--log", str(C1_LOG),
+                        "--state", str(tmp_path / "s.json"), "--out", str(tmp_path / "o.json")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout
+    assert not (tmp_path / "o.json").exists()
+
+
+def test_resumed_run_uses_stored_baseline_and_global_steps(tmp_path):
+    # A resumed log starts at global step 7; the first run's baseline (steps 1-3) and checked_through live in the state.
+    text = C2_LOG.read_text(encoding="utf-8", errors="replace")
+    matches = list(re.finditer(r"\{'loss': [^}]*\}", text))
+    tail = text[matches[5].end():]
+    full, _ = steps_of(C2_LOG)
+    base = sr.baseline_from_steps([dict(full)[1], dict(full)[2], dict(full)[3]])
+    log = tmp_path / "resumed.log"
+    log.write_text(tail)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"baseline": base, "checked_through": 6}))
+    rc, lines = sr.watch(log, state, tmp_path / "out.json")
+    assert rc == 3, lines
+    assert json.loads((tmp_path / "out.json").read_text())["step"] == 9
+
+
+def test_window_flags_non_finite_loss_and_zero_progress():
+    base = sr.C1_BASELINE
+    ok = {"entropy": "0.15", "episode/truncation_rate": "0", "sampling/is_ratio_max": "1.5",
+          "sampling/logratio_mean": "-0.02", "episode/empty_turns": "0", "episode/generation_tokens": "1500",
+          "reward/objective": "0.9", "loss": "0.1", "grad_norm": "0.2"}
+    assert sr.check_window([ok, ok, ok], base) == []
+    bad = dict(ok, loss="nan")
+    assert any("non-finite loss" in r for r in sr.check_window([ok, ok, bad], base))
+    idle = dict(ok, grad_norm="0")
+    assert any("zero progress" in r for r in sr.check_window([idle, idle, idle], base))
+
+
+def test_is_ratio_must_sit_at_cap_on_all_three_steps():
+    base = sr.C1_BASELINE
+    ok = {"sampling/is_ratio_max": "3.0"}
+    assert any("at the 3 cap" in r for r in sr.check_window([ok, ok, ok], base))
+    assert not any("cap" in r for r in sr.check_window([ok, ok, {"sampling/is_ratio_max": "2.0"}], base))
+
+
+def test_check_config_accepts_a_compliant_config():
+    assert sr.check_config(good_cfg()) == []
+
+
+def test_check_config_refuses_each_collapse_setting():
+    assert any("loss_forward_importance_weights" in r for r in
+               sr.check_config(good_cfg(beta=0.0, loss_forward_importance_weights=True)))
+    assert any("lower importance-weight clamp" in r for r in sr.check_config(good_cfg(beta=0.0, isr_geo_band_min=None)))
+    assert sr.check_config(good_cfg(beta=0.0)) == []
+    assert any("learning_rate" in r for r in sr.check_config(good_cfg(learning_rate=5e-5)))
+    assert sr.check_config(good_cfg(learning_rate=5e-5, allow_high_lr=True)) == []
+    assert any("save_steps 10" in r for r in sr.check_config(good_cfg(save_steps=10)))
+    assert any("save_steps is missing" in r for r in sr.check_config(good_cfg(save_steps=None)))
+    assert any("lora_r" in r for r in sr.check_config(good_cfg(lora_r=16)))
+    assert any("lacks" in r for r in sr.check_config(good_cfg(lora_target_modules=MODULES[:-1])))
+    assert any("zero_gradient_round_limit" in r for r in sr.check_config(good_cfg(zero_gradient_round_limit=None)))
+
+
+def test_c2_yaml_is_refused_with_the_real_reasons():
+    reasons = sr.check_config(sr.parse_flat_yaml(C2_YAML))
+    assert any("no trust region" in r for r in reasons)
+    assert any("learning_rate 5e-05" in r for r in reasons)
+    assert any("save_steps 10" in r for r in reasons)
+
+
+def make_repo(tmp_path, cfg_text):
+    """A repo tree the launcher can run from: its hf_jobs and the stability checker are copies, the rest of sensorbench
+    is symlinked, and the config is a file under the tree (the launcher needs its config under REPO_ROOT)."""
+    repo = tmp_path / "repo"
+    sb, scripts = repo / "sensorbench", repo / "sensorbench/scripts"
+    scripts.mkdir(parents=True)
+    for entry in (ROOT / "sensorbench").iterdir():
+        if entry.name != "scripts":
+            (sb / entry.name).symlink_to(entry)
+    for entry in SCRIPTS.iterdir():
+        if entry.name not in ("hf_jobs",):
+            (scripts / entry.name).symlink_to(entry)
+    shutil.copytree(HF_JOBS, scripts / "hf_jobs", ignore=shutil.ignore_patterns("__pycache__"))
+    (repo / ".env").write_text("")  # common.sh sources it; the test needs no keys
+    (repo / "cfg").mkdir()
+    (repo / "cfg/run.yaml").write_text(cfg_text)
+    return repo
+
+
+def compliant_yaml():
+    mods = "\n".join(f"- {m}" for m in MODULES)
+    return ("model_name_or_path: rahulsingh22/sensorbench-q35-rl-c1-merged\nuse_peft: true\nbeta: 0.01\n"
+            "loss_forward_importance_weights: false\nisr_geo_band_min: 0.5\nlora_r: 64\nlora_alpha: 128\n"
+            f"lora_target_modules:\n{mods}\nlearning_rate: 5.0e-06\nsave_steps: 3\nmax_steps: 60\n")
+
+
+def launch_env(d, repo, stage_logs):
+    env = L.base_env(d)
+    jobs_sha = subprocess.run([sys.executable, str(repo / "sensorbench/scripts/hf_jobs/snapshot_hash.py"),
+                               "--jobs-only", str(repo / "sensorbench/scripts/hf_jobs")],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    (d["runs"] / "preflight_pass.json").write_text(json.dumps(
+        {"passed": True, "snapshot_sha": L.SNAPSHOT, "commit": L.COMMIT, "jobs_sha": jobs_sha, "config": "cfg/run.yaml",
+         "job_id": "0" * 24, "image": "x"}))
+    ld = d["tmp"] / "trainer_logs"
+    ld.mkdir(exist_ok=True)
+    for i, chunk in enumerate(stage_logs, 1):
+        (ld / f"{i}.txt").write_text(chunk)
+    env.update(STUB_TRAINER_LOGDIR=str(ld), STEP_S_EST="60", MAX_STEPS="60", TRAINER_MIN="60", VLLM_MIN="65",
+               POLL_S="1", STALL_MIN="30", NOLINE_MIN="30")
+    return env
+
+
+def run_launch(d, repo, env):
+    return subprocess.run(["/bin/bash", str(repo / "sensorbench/scripts/hf_jobs/env_grpo_ng.sh"), "cfg/run.yaml"],
+                          env=env, capture_output=True, text=True, timeout=120, cwd=str(repo))
+
+
+@pytest.fixture
+def env_dir(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "uvx").write_text(L.UVX_STUB.format(python=sys.executable))
+    (bin_dir / "uvx").chmod(0o755)
+    (bin_dir / "sleep").write_text(L.SLEEP_STUB)
+    (bin_dir / "sleep").chmod(0o755)
+    state = tmp_path / "state"
+    for sub in ("roles", "cancelled", "counts"):
+        (state / sub).mkdir(parents=True)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    return {"bin": bin_dir, "state": state, "runs": runs, "tmp": tmp_path}
+
+
+def c2_increments():
+    """The c2 log cut into one chunk per completed step, each chunk ending at its metrics line (what the watch fetches)."""
+    text = C2_LOG.read_text(encoding="utf-8", errors="replace")
+    chunks, prev = [], 0
+    for m in re.finditer(r"\{'loss': [^}]*\}", text):
+        chunks.append(text[prev:m.end()])
+        prev = m.end()
+    return chunks
+
+
+def test_launcher_refuses_the_c2_config_before_any_hf_call(tmp_path, env_dir):
+    repo = make_repo(tmp_path, C2_YAML.read_text())
+    r = run_launch(env_dir, repo, launch_env(env_dir, repo, ["x"]))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "stability_rules.py refused" in r.stderr, r.stderr
+    assert not [c for c in L.calls(env_dir) if c[:2] == ["jobs", "run"]], "a job was launched"
+
+
+def test_launcher_stops_and_cancels_both_jobs_on_the_c2_collapse(tmp_path, env_dir):
+    repo = make_repo(tmp_path, compliant_yaml())
+    env = launch_env(env_dir, repo, c2_increments())
+    env.update(TAG="sbtest")
+    r = run_launch(env_dir, repo, env)
+    assert r.returncode == 5, r.stdout + r.stderr
+    assert "STABILITY STOP at step 9" in r.stdout, r.stdout
+    assert "WATCH STOP: stability check failed" in r.stdout, r.stdout
+    assert len(L.cancelled_ids(env_dir)) == 2, r.stdout
+    rec = json.loads((env_dir["runs"] / "sbtest.stability.json").read_text())
+    # The c2 log's first save (checkpoint-10) comes after step 9, so the record names no checkpoint yet.
+    assert rec["step"] == 9 and rec["reasons"] and rec["last_checkpoint_saved_step"] is None
+
+
+def test_launcher_stable_c1_run_is_not_stopped_by_the_watch(tmp_path, env_dir):
+    repo = make_repo(tmp_path, compliant_yaml())
+    c1 = C1_LOG.read_text(encoding="utf-8", errors="replace")
+    chunks, prev = [], 0
+    for m in re.finditer(r"\{'loss': [^}]*\}", c1):
+        chunks.append(c1[prev:m.end()])
+        prev = m.end()
+    env = launch_env(env_dir, repo, chunks)
+    env.update(STUB_TRAINER_STAGES="RUNNING,COMPLETED")
+    r = run_launch(env_dir, repo, env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "STABILITY STOP" not in r.stdout and "WATCH STOP" not in r.stdout, r.stdout

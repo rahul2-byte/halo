@@ -82,6 +82,8 @@ print(steps if re.fullmatch(r"\d+", steps) else "")
 PY
 }
 CFG_MAX_STEPS="$(lora_guard "$CFG_PATH")"
+# Stability gate (stability_rules.py): a GRPO config the stability watch cannot protect is refused before any hf call.
+python3 "$HERE/../stability_rules.py" config "$CFG_PATH" >&2 || { echo "REFUSED: stability_rules.py refused $CFG (reasons above). Nothing launched." >&2; exit 1; }
 # The same keys on the command line would bypass the config the guard just read.
 for a in "$@"; do
   case "$a" in
@@ -325,6 +327,16 @@ while :; do
         [ "$LINE_STALE" -lt "$NOLINE_MAX_POLLS" ] || { STOP="no new log line for ${NOLINE_MIN} min before the first PHASE"; RC=1; break; }
       fi
     fi
+  fi
+  # Stability watch (stability_rules.py): every 3 completed steps the last 3 are checked against the baseline. A violation
+  # stops the run (RC 5) and both jobs are cancelled below; a failed check also stops it (fail closed). Reasons go to
+  # runs/<TAG>.stability.json, which names the last checkpoint, so the run restarts from there.
+  if [ "$FETCH_OK" = 1 ] && [ -f "$LOG_FETCH" ]; then
+    stab_rc=0
+    stab_out="$(python3 "$HERE/../stability_rules.py" watch --log "$LOG_FETCH" --state "$RUNS/${TAG}.stability_state.json" --out "$RUNS/${TAG}.stability.json" 2>&1)" || stab_rc=$?
+    printf '%s\n' "$stab_out" | grep -v '^stability ok' || true
+    if [ "$stab_rc" = 3 ]; then STOP="stability check failed at a checkpoint (STABILITY STOP above; see $RUNS/${TAG}.stability.json)"; RC=5; break; fi
+    if [ "$stab_rc" != 0 ]; then STOP="stability watch failed (rc $stab_rc)"; RC=5; break; fi
   fi
   if job_terminal "$ts"; then [ "$ts" = COMPLETED ] || { STOP="trainer ended $ts"; RC=1; }; break; fi
   if job_terminal "$vs"; then STOP="vLLM ended $vs first"; RC=1; break; fi
