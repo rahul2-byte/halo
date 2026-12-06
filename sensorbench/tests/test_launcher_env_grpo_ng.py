@@ -45,6 +45,12 @@ if argv[:2] == ["jobs", "run"]:
 elif argv[:2] == ["jobs", "inspect"]:
     jid = argv[2]
     role = (d / "roles" / jid).read_text()
+    fail_first = int(os.environ.get("STUB_" + role.upper() + "_FAIL_FIRST", "0"))
+    ic_path = d / "counts" / (jid + ".insp")
+    ic = int(ic_path.read_text()) if ic_path.exists() else 0
+    ic_path.write_text(str(ic + 1))
+    if ic < fail_first:
+        sys.exit(1)  # a transient inspect failure: no output at all
     if (d / "cancelled" / jid).exists():
         stage = "CANCELED"
     else:
@@ -55,10 +61,23 @@ elif argv[:2] == ["jobs", "inspect"]:
         stage = seq[min(k, len(seq) - 1)]
     print(json.dumps({{"status": {{"stage": stage}}}}))
 elif argv[:2] == ["jobs", "cancel"]:
-    (d / "cancelled" / argv[2]).write_text("1")
-    print("cancelled")
+    cc_path = d / "counts" / (argv[2] + ".cancel")
+    cc = int(cc_path.read_text()) if cc_path.exists() else 0
+    cc_path.write_text(str(cc + 1))
+    if cc >= int(os.environ.get("STUB_CANCEL_IGNORE", "0")):  # the first N cancels are silently ignored
+        (d / "cancelled" / argv[2]).write_text("1")
+    print("cancel requested")
 elif argv[:2] == ["jobs", "logs"]:
-    print("log text for " + argv[2])
+    role = (d / "roles" / argv[2]).read_text()
+    logdir = os.environ.get("STUB_" + role.upper() + "_LOGDIR")
+    if not logdir:
+        print("log text for " + argv[2])
+    else:  # like hf jobs logs: the whole log so far. Fetch k returns files 1..k+1 (the last file repeats)
+        files = sorted(pathlib.Path(logdir).glob("*.txt"), key=lambda p: int(p.stem))
+        lc_path = d / "counts" / (argv[2] + ".logs")
+        lc = int(lc_path.read_text()) if lc_path.exists() else 0
+        lc_path.write_text(str(lc + 1))
+        sys.stdout.write("".join(f.read_text() for f in files[:min(lc + 1, len(files))]))
 else:
     sys.exit(2)
 '''
@@ -134,7 +153,7 @@ def write_variant(d, name, old, new):
 
 
 def test_scripts_pass_bash_syntax():
-    for rel in ("env_grpo_ng.sh", "env_grpo_ng_trainer.sh", "config_check.sh", "common.sh"):
+    for rel in ("env_grpo_ng.sh", "env_grpo_ng_trainer.sh", "config_check.sh", "common.sh", "job_watch.sh"):
         r = subprocess.run(["/bin/bash", "-n", str(ROOT / "sensorbench/scripts/hf_jobs" / rel)],
                            capture_output=True, text=True)
         assert r.returncode == 0, f"{rel}: {r.stderr}"
@@ -211,7 +230,7 @@ def test_exit_trap_cancels_running_jobs_on_termination(env_dir):
         if proc.poll() is None:
             proc.kill()
     assert proc.returncode == 130, err
-    assert out.count("cancel sent on exit") == 2, out
+    assert out.count("cancel verified") == 2, out
     assert len(cancelled_ids(env_dir)) == 2
 
 
@@ -256,3 +275,122 @@ def test_the_documented_override_launches_with_a_warning(env_dir):
     r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", SB_SKIP_PREFLIGHT="1")
     assert r.returncode == 0 and "WARNING: SB_SKIP_PREFLIGHT=1" in r.stderr
     assert "DRY RUN, nothing launched" in r.stdout
+
+
+# ---- built-in watch: trainer faults, stalls, transient inspects, verified cancels -------------------------------
+
+PHASE_LINE = "12/06/2026 10:38:{s:02d} - INFO - halo.diagnostics.phase_events - PHASE step=1 name=loss_forward seconds=15.390\n"
+SANDBOX = ("\x1b[36m(EnvironmentActor pid=2207)\x1b[0m Traceback (most recent call last):\n"
+           "  File \"model.py\", line 2, in <module>\n"
+           "\x1b[36m(EnvironmentActor pid=2207)\x1b[0m sensorbench.env.PythonRunFailed: Traceback (most recent call last):\n"
+           "ZeroDivisionError: division by zero\n")
+RANK0_FAULT = ("[rank0]: Traceback (most recent call last):\n"
+               "[rank0]:   File \"train_env_grpo.py\", line 9, in <module>\n"
+               "[rank0]: torch.OutOfMemoryError: CUDA out of memory\n")
+
+
+def role_id(d, role):
+    return next(p.name for p in (d["state"] / "roles").iterdir() if p.read_text() == role)
+
+
+def watch_env(d, logs, **extra):
+    ld = d["tmp"] / "trainer_logs"
+    ld.mkdir(exist_ok=True)
+    for i, text in enumerate(logs, 1):
+        (ld / f"{i}.txt").write_text(text)
+    return dict(STUB_TRAINER_LOGDIR=str(ld), **extra)
+
+
+def test_fault_filter_keeps_sandbox_and_ignores_actor_lines_directly(tmp_path):
+    hf_dir = ROOT / "sensorbench/scripts/hf_jobs"
+    sb = tmp_path / "sandbox.log"
+    sb.write_text(SANDBOX)
+    rk = tmp_path / "rank.log"
+    rk.write_text(SANDBOX + RANK0_FAULT)
+    cmd = '. "$1/job_watch.sh"; trainer_fatal_line "$2"'
+    empty = subprocess.run(["/bin/bash", "-c", cmd, "x", str(hf_dir), str(sb)], capture_output=True, text=True)
+    hit = subprocess.run(["/bin/bash", "-c", cmd, "x", str(hf_dir), str(rk)], capture_output=True, text=True)
+    assert empty.stdout == "", empty.stdout
+    assert hit.stdout.startswith("[rank0]: Traceback"), hit.stdout
+
+
+def test_sandbox_tracebacks_do_not_stop_the_watch(env_dir):
+    logs = [PHASE_LINE.format(s=1) + SANDBOX, PHASE_LINE.format(s=2) + SANDBOX,
+            SANDBOX * 2 + PHASE_LINE.format(s=3), PHASE_LINE.format(s=4) + SANDBOX]
+    r = run_launcher(env_dir, [SMOKE], timeout=60,
+                     **watch_env(env_dir, logs, STUB_TRAINER_STAGES="RUNNING,RUNNING,RUNNING,COMPLETED"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "WATCH STOP" not in r.stdout, r.stdout
+
+
+def test_rank0_traceback_cancels_both_jobs_with_the_reason(env_dir):
+    logs = [PHASE_LINE.format(s=1), PHASE_LINE.format(s=1) + RANK0_FAULT]
+    r = run_launcher(env_dir, [SMOKE], timeout=60, **watch_env(env_dir, logs))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "WATCH STOP: trainer fault line: [rank0]: Traceback" in r.stdout, r.stdout
+    assert len(cancelled_ids(env_dir)) == 2
+    assert r.stdout.count("cancel verified") == 2
+
+
+def test_phase_stall_after_first_phase_cancels_both(env_dir):
+    logs = [PHASE_LINE.format(s=1)] + [f"booting shard {i}\n" for i in range(6)]
+    r = run_launcher(env_dir, [SMOKE], timeout=60, STALL_MIN="1", **watch_env(env_dir, logs))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "WATCH STOP: no new PHASE line for 1 min" in r.stdout, r.stdout
+    assert len(cancelled_ids(env_dir)) == 2
+
+
+def test_silent_log_before_first_phase_cancels_after_noline_min(env_dir):
+    logs = ["loading weights\n"] * 6
+    r = run_launcher(env_dir, [SMOKE], timeout=60, NOLINE_MIN="1", **watch_env(env_dir, logs))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "WATCH STOP: no new log line for 1 min before the first PHASE" in r.stdout, r.stdout
+
+
+def test_trainer_error_stage_stops_the_watch(env_dir):
+    logs = [PHASE_LINE.format(s=1), PHASE_LINE.format(s=2)]
+    r = run_launcher(env_dir, [SMOKE], timeout=60,
+                     **watch_env(env_dir, logs, STUB_TRAINER_STAGES="RUNNING,ERROR"))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "WATCH STOP: trainer stage ERROR" in r.stdout, r.stdout
+    assert len(cancelled_ids(env_dir)) == 2
+
+
+def test_transient_inspect_failures_do_not_end_the_watch(env_dir):
+    logs = [PHASE_LINE.format(s=i) for i in range(1, 6)]
+    r = run_launcher(env_dir, [SMOKE], timeout=60,
+                     **watch_env(env_dir, logs, STUB_TRAINER_STAGES="RUNNING,COMPLETED",
+                                 STUB_TRAINER_FAIL_FIRST="3"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.count("trainer=ERR") == 3, r.stdout
+    assert "cannot inspect" not in r.stdout and "WATCH STOP" not in r.stdout
+
+
+def test_sustained_inspect_failure_for_5_min_cancels_and_reports_unverified(env_dir):
+    # Inspect never works again, so no cancel can be verified: the watch says so loudly and exits 4.
+    logs = [PHASE_LINE.format(s=1)] * 12
+    r = run_launcher(env_dir, [SMOKE], timeout=60,
+                     **watch_env(env_dir, logs, STUB_TRAINER_FAIL_FIRST="999"))
+    assert r.returncode == 4, r.stdout + r.stderr
+    assert "WATCH STOP: cannot inspect jobs for 5 min" in r.stdout, r.stdout
+    assert "UNVERIFIED CANCEL" in r.stderr
+
+
+def test_cancel_that_does_not_take_is_retried_until_verified(env_dir):
+    logs = [PHASE_LINE.format(s=1), PHASE_LINE.format(s=1) + RANK0_FAULT]
+    r = run_launcher(env_dir, [SMOKE], timeout=60,
+                     **watch_env(env_dir, logs, STUB_CANCEL_IGNORE="1"))
+    assert r.returncode == 1, r.stdout + r.stderr
+    tid = role_id(env_dir, "trainer")
+    assert sum(1 for c in calls(env_dir) if c[:2] == ["jobs", "cancel"] and c[2] == tid) == 2
+    assert f"cancel verified: {tid} stage=CANCELED (attempt 2)" in r.stdout, r.stdout
+
+
+def test_cancel_never_verified_exits_nonzero_and_says_unverified(env_dir):
+    logs = [PHASE_LINE.format(s=1), PHASE_LINE.format(s=1) + RANK0_FAULT]
+    r = run_launcher(env_dir, [SMOKE], timeout=60,
+                     **watch_env(env_dir, logs, STUB_CANCEL_IGNORE="99"))
+    tid = role_id(env_dir, "trainer")
+    assert r.returncode == 4, r.stdout + r.stderr
+    assert sum(1 for c in calls(env_dir) if c[:2] == ["jobs", "cancel"] and c[2] == tid) == 3
+    assert f"UNVERIFIED CANCEL: job {tid}" in r.stderr, r.stderr

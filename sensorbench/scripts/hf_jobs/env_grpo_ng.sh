@@ -13,6 +13,7 @@
 # RUNS (default: the white/runs folder) holds jobs.json and the logs.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
+. "$(dirname "$0")/job_watch.sh"
 CFG="${1:-${CONFIG:-examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-smoke.yaml}}"; shift || true
 CFG_PATH="$REPO_ROOT/$CFG"; [ -f "$CFG_PATH" ] || CFG_PATH="$CFG"   # repo-relative, or an absolute path
 [ -f "$CFG_PATH" ] || { echo "config not found: $CFG" >&2; exit 1; }
@@ -166,24 +167,26 @@ if [ "${DRY_RUN:-0}" = 1 ]; then
   exit 0
 fi
 
-VID=""; TID=""
+VID=""; TID=""; CANCEL_FAILED=0; CANCEL_TRIED=""
+# Every cancel is verified (cancel_verified in job_watch.sh): a job counts as cancelled only once it reads a terminal stage.
 cancel_all() {
+  local j
   for j in "$TID" "$VID"; do
-    if [ -n "$j" ]; then
-      if hf jobs cancel "$j" >/dev/null 2>&1; then echo "cancel sent: $j"; else echo "cancel (already ended?): $j"; fi
-    fi
+    [ -n "$j" ] || continue
+    CANCEL_TRIED="$CANCEL_TRIED $j"
+    cancel_verified "$j" || CANCEL_FAILED=1
   done
 }
-# EXIT trap (any exit: error, signal, normal end before both jobs are terminal): cancel every job not yet terminal.
-# A finished pair has nothing to cancel, so the normal path costs no extra call beyond cancel_all.
+# EXIT trap (any exit: error, signal, interrupt before cancel_all ran): verify-cancel every job not yet terminal and not
+# already tried by cancel_all, so a job never gets a second round of cancels.
 cancel_unfinished() {
   local j s
   for j in "$TID" "$VID"; do
     [ -n "$j" ] || continue
+    case " $CANCEL_TRIED " in *" $j "*) continue;; esac
     s="$(job_stage "$j")"
     job_terminal "$s" && continue
-    [ "$s" = CANCELING ] && continue
-    if hf jobs cancel "$j" >/dev/null 2>&1; then echo "cancel sent on exit (stage $s): $j"; else echo "cancel failed or already ended on exit (stage $s): $j" >&2; fi
+    cancel_verified "$j" || { echo "UNVERIFIED CANCEL on exit (job $j); exiting 4" >&2; exit 4; }
   done
 }
 trap cancel_unfinished EXIT
@@ -232,24 +235,51 @@ else
   launch_trainer || { echo "trainer launch failed; cancelling vLLM"; cancel_all; exit 1; }
 fi
 
-RC=0; bad=0
+# Built-in watch (rule: no hand-rolled regex watchers). Every POLL_S it reads both stages and the trainer's log. It stops, and
+# cancels both jobs, only for: a failed inspect that lasts 5 min; a trainer stage ERROR/FAILED; a trainer fault line
+# (trainer_fatal_line: never EnvironmentActor or sandbox output); no new PHASE line for STALL_MIN min after the first one;
+# or no new log line for NOLINE_MIN min before it. Each stop prints "WATCH STOP: <reason>".
+RC=0; bad=0; STOP=""
 T0=$SECONDS   # start of the watch; the SCHEDULING guard measures from here
+POLL_S="${POLL_S:-30}"; STALL_MIN="${STALL_MIN:-12}"; NOLINE_MIN="${NOLINE_MIN:-8}"
+ERR_MAX_POLLS=$(( 300 / POLL_S ))
+PHASE_MAX_POLLS=$(( STALL_MIN * 60 / POLL_S ))
+NOLINE_MAX_POLLS=$(( NOLINE_MIN * 60 / POLL_S ))
+LOG_FETCH="$RUNS/${TAG}_trainer.watch.log"
+LAST_LINES=-1; LINE_STALE=0; LAST_PHASE=-1; PHASE_STALE=0
 while :; do
-  sleep 30
+  sleep "$POLL_S"
   ts=$(job_stage "$TID"); vs=$(job_stage "$VID")
   echo "$(date -u +%H:%M:%S) trainer=$ts vllm=$vs"
   if [ "$ts" = ERR ] || [ "$vs" = ERR ]; then
-    bad=$((bad+1)); if [ $bad -ge 10 ]; then echo "cannot inspect jobs; cancelling"; RC=2; break; fi
+    bad=$((bad+1)); if [ $bad -ge $ERR_MAX_POLLS ]; then STOP="cannot inspect jobs for $((bad * POLL_S / 60)) min (trainer=$ts vllm=$vs)"; RC=2; break; fi
   else bad=0; fi
   if { [ "$ts" = SCHEDULING ] || [ "$vs" = SCHEDULING ]; } && [ $((SECONDS - T0)) -ge $((SCHED_MAX_MIN * 60)) ]; then
     echo "SCHEDULING GUARD: still waiting after ${SCHED_MAX_MIN} min (trainer=$ts vllm=$vs); cancelling both so one job is not paid for while the other waits"; RC=3; break
   fi
-  if job_terminal "$ts"; then [ "$ts" = COMPLETED ] || RC=1; break; fi
-  if job_terminal "$vs"; then echo "vLLM ended first; cancelling trainer"; RC=1; break; fi
+  if [ "$ts" = ERROR ] || [ "$ts" = FAILED ]; then STOP="trainer stage $ts"; RC=1; break; fi
+  # Captured with $(...), not redirected on the hf call (see cancel_verified in job_watch.sh).
+  if [ -n "$TID" ] && logs_now="$(hf jobs logs "$TID" 2>/dev/null)"; then printf '%s\n' "$logs_now" | strip_ansi > "$LOG_FETCH"; fi
+  if [ -f "$LOG_FETCH" ]; then
+    fault="$(trainer_fatal_line "$LOG_FETCH")"
+    if [ -n "$fault" ]; then STOP="trainer fault line: ${fault:0:240}"; RC=1; break; fi
+    nl=$(wc -l < "$LOG_FETCH"); np=$(count_phase "$LOG_FETCH")
+    if [ "$nl" != "$LAST_LINES" ]; then LINE_STALE=0; LAST_LINES=$nl; else LINE_STALE=$((LINE_STALE+1)); fi
+    if [ "$np" != "$LAST_PHASE" ]; then PHASE_STALE=0; LAST_PHASE=$np; else PHASE_STALE=$((PHASE_STALE+1)); fi
+    if [ "$np" -gt 0 ]; then
+      [ "$PHASE_STALE" -lt "$PHASE_MAX_POLLS" ] || { STOP="no new PHASE line for ${STALL_MIN} min (last PHASE count $np)"; RC=1; break; }
+    else
+      [ "$LINE_STALE" -lt "$NOLINE_MAX_POLLS" ] || { STOP="no new log line for ${NOLINE_MIN} min before the first PHASE"; RC=1; break; }
+    fi
+  fi
+  if job_terminal "$ts"; then [ "$ts" = COMPLETED ] || { STOP="trainer ended $ts"; RC=1; }; break; fi
+  if job_terminal "$vs"; then STOP="vLLM ended $vs first"; RC=1; break; fi
 done
+[ -z "$STOP" ] || echo "WATCH STOP: $STOP"
 cancel_all
+[ "$CANCEL_FAILED" = 0 ] || { echo "UNVERIFIED CANCEL: at least one job may still be running (see above); check hf jobs ps"; RC=4; }
 sleep 5
-[ -z "$VID" ] || hf jobs logs "$VID" > "$RUNS/${TAG}_vllm.log" 2>&1 || true
-[ -z "$TID" ] || hf jobs logs "$TID" > "$RUNS/${TAG}_trainer.log" 2>&1 || true
+[ -z "$VID" ] || { final_vllm="$(hf jobs logs "$VID" 2>&1)" || true; printf '%s\n' "$final_vllm" > "$RUNS/${TAG}_vllm.log"; }
+[ -z "$TID" ] || { final_trainer="$(hf jobs logs "$TID" 2>&1)" || true; printf '%s\n' "$final_trainer" > "$RUNS/${TAG}_trainer.log"; }
 echo "logs: $RUNS/${TAG}_{vllm,trainer}.log  (rc=$RC). Now run: hf jobs ps (must be empty); record real cost in runs/spend.json"
 exit $RC

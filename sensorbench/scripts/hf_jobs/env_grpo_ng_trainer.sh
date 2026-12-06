@@ -29,11 +29,13 @@ echo "rollout_server_url=$SERVER_URL  weight-sync group_host=$VLLM_GROUP_HOST (t
 . /workspace/sensorbench/scripts/hf_jobs/pre_gpu.sh "$CFG" "$SERVER_URL" "$@"
 
 echo "waiting for http://${VLLM_HOST}:8000/health (max ${WAIT_MAX_S}s)"
-start=$SECONDS
+start=$SECONDS; beat=$SECONDS
 until curl -sf "http://${VLLM_HOST}:8000/health" >/dev/null; do
   if [ $((SECONDS - start)) -ge "$WAIT_MAX_S" ]; then
     echo "vLLM not healthy after ${WAIT_MAX_S}s; giving up (exit 1)"; exit 1
   fi
+  # A line every minute: the launcher's watch stops a run that prints nothing for 8 min before its first PHASE line.
+  if [ $((SECONDS - beat)) -ge 60 ]; then echo "still waiting for vLLM health ($((SECONDS - start))s)"; beat=$SECONDS; fi
   sleep 5
 done
 echo "vLLM up after $((SECONDS - start))s"
