@@ -21,28 +21,39 @@ HEALTH_CMD="${HEALTH_CMD:-python3 -c 'import urllib.request; urllib.request.urlo
   COMPILE_ROLE=vllm bash "$HERE/compile_cache.sh" save || true
 ) >"${COMPILE_SAVE_LOG:-/tmp/sb_cache_save.log}" 2>&1 &
 
-# Dead-man switch (W2c): the server ends the job when the trainer is gone. The trainer's alias must resolve on the group
-# network; once it has resolved, five minutes without it end the server, and so does a trainer that never shows up in
-# 20 minutes. The loop runs in the background and kills this shell's PID, which exec then gives to vllm serve.
+# Partner watchdog (X1): ends this server only when the trainer is gone, never on a guess. It arms after a self-test:
+# python3 is present, HF_NETWORK_GROUP_PREFIX is set, and this job's own alias (vllm) resolves. A failed self-test
+# DISABLES it with a log line and it never kills. Once armed, the trainer alias must have resolved at least once; if it
+# then stays unresolved for DEADMAN_DOWN_S (300 s), the server gets SIGTERM, then SIGKILL after 30 s. A trainer that never
+# shows up is left to the job timeouts. ALIAS_CMD (a test hook) is a command that takes an alias name and exits 0 when it
+# resolves; by default alias_up does a DNS lookup on the group network.
 WRAPPER_PID=$$
+WATCH_LOG="${DEADMAN_LOG:-/tmp/sb_deadman.log}"   # its own file: the cache save truncates its log
+alias_up() { python3 -c 'import socket,sys; socket.gethostbyname(sys.argv[1])' "${HF_NETWORK_GROUP_PREFIX:-}$1"; }
 (
-  seen=0; start=$SECONDS; down_since=""
+  log() { echo "dead-man: $*" >&2; }
+  if ! command -v python3 >/dev/null 2>&1 || [ -z "${HF_NETWORK_GROUP_PREFIX:-}" ] \
+     || ! "${ALIAS_CMD:-alias_up}" vllm >/dev/null 2>&1; then
+    log "DISABLED: the self-test failed (python3, HF_NETWORK_GROUP_PREFIX, or this job's own alias vllm). The watchdog never ends the server."
+    exit 0
+  fi
+  seen=0; down_since=""
   while sleep "${DEADMAN_PERIOD_S:-60}"; do
-    if eval "${ALIAS_CMD:-python3 -c 'import socket; socket.gethostbyname(\"${HF_NETWORK_GROUP_PREFIX:-}trainer\")'}" >/dev/null 2>&1; then
+    kill -0 "$WRAPPER_PID" 2>/dev/null || exit 0   # the server has exited: the watchdog ends with it
+    if "${ALIAS_CMD:-alias_up}" trainer >/dev/null 2>&1; then
       seen=1; down_since=""
       continue
     fi
-    if [ "$seen" = 0 ]; then
-      [ $((SECONDS - start)) -ge "${DEADMAN_FIRST_S:-1200}" ] || continue
-      echo "dead-man: the trainer alias never resolved in 20 min; ending the server" >&2
-    else
-      [ -n "$down_since" ] || down_since=$SECONDS
-      [ $((SECONDS - down_since)) -ge "${DEADMAN_DOWN_S:-300}" ] || continue
-      echo "dead-man: the trainer alias has not resolved for 5 min; ending the server" >&2
-    fi
+    [ "$seen" = 1 ] || continue
+    [ -n "$down_since" ] || down_since=$SECONDS
+    [ $((SECONDS - down_since)) -ge "${DEADMAN_DOWN_S:-300}" ] || continue
+    log "the trainer alias was seen and has not resolved for ${DEADMAN_DOWN_S:-300} s: SIGTERM to the server"
     kill -TERM "$WRAPPER_PID" 2>/dev/null || true
+    sleep 30
+    log "SIGKILL to the server if it is still up"
+    kill -KILL "$WRAPPER_PID" 2>/dev/null || true
     exit 0
   done
-) >>"${COMPILE_SAVE_LOG:-/tmp/sb_cache_save.log}" 2>&1 &
+) >>"$WATCH_LOG" 2>&1 &
 
 exec vllm serve "$@"

@@ -3,7 +3,7 @@
 # Trainer gets --rollout_server_url=http://<prefix>vllm:8000 (built inside the job) and VLLM_GROUP_HOST = its own IP for NCCL.
 # Knobs: TRAINER_FLAVOR / VLLM_FLAVOR (h200, rtx-pro-6000, l40sx1 for vLLM), TRAINER_RATE / VLLM_RATE ($/h, default per flavor),
 #   IMAGE (trainer), VLLM_IMAGE, ATTN (trainer attention; default sdpa on rtx-pro-6000), VLLM_UTIL (--gpu-memory-utilization),
-#   MAX_STEPS (passes --max_steps, e.g. 2 for a compatibility test), STEP_S_EST (seconds per RL step, for the TRAINER_MIN warning),
+#   MAX_STEPS (passes --max_steps, e.g. 2 for a compatibility test), STEP_S_EST (required, no default: measured seconds per RL step, sizes TRAINER_MIN), CAP_USD (required: worst-case ceiling),
 #   CONFIG (config path; the first argument wins over it), VLLM_TOOL_PARSER / VLLM_REASONING_PARSER / VLLM_SERVE_EXTRA (serve flags).
 # Usage: [DRY_RUN=1] env_grpo_ng.sh [config relative to repo root] [halo args...]
 # Run it under systemd, so a stop or a suspend cannot orphan paid jobs: systemd-run gives TimeoutStopSec=300, which
@@ -11,8 +11,8 @@
 # dead-man switches end the jobs then):
 #   systemd-run --user --collect --property=TimeoutStopSec=300 --setenv=PATH=$PATH --unit=sb-<tag> bash -c \
 #     'cd <repo> && set -a && . ./.env && set +a && TAG=<tag> <knobs> bash sensorbench/scripts/hf_jobs/env_grpo_ng.sh <config>'
-# Without systemd the launcher warns at start. Timeouts: TRAINER_MIN defaults to MAX_STEPS x STEP_S_EST + 20 min start-up
-# + 10 min; VLLM_MIN defaults to TRAINER_MIN + 5. Both print when computed.
+# Without systemd the launcher warns at start. Timeouts: TRAINER_MIN = ceil(MAX_STEPS x STEP_S_EST / 60) + 12 min start-up
+# + 10 min; VLLM_MIN = TRAINER_MIN + 5. CAP_USD and STEP_S_EST are required (no defaults). Both timeouts print when computed.
 # Rule 19: the config must set use_peft true and LoRA r64 / alpha 128 on every linear module; refused before any hf call.
 # SCHED_MAX_MIN (default 8): cancel both jobs if either is still SCHEDULING after that long. Launch output: LAUNCH_LOG.
 # LAUNCH_ORDER (default trainer-first when flavors differ) and VLLM_FALLBACK_FLAVORS (default empty: no fallback unless set).
@@ -102,18 +102,19 @@ check_image "$TRAINER_IMAGE"   # an IMAGE= override must be digest-pinned and li
 EXTRA=(); ATTN_VAL="$(flavor_attn "$TRAINER_FLAVOR")"
 [ -z "$ATTN_VAL" ] || EXTRA+=(--attn_implementation="$ATTN_VAL")
 [ -z "${MAX_STEPS:-}" ] || EXTRA+=(--max_steps="$MAX_STEPS")
-# Trainer wall time: a warning, not a refusal (defaults kept). Start-up is about 20 min.
-STEP_S_EST="${STEP_S_EST:-750}"; MAX_STEPS_EFF="${MAX_STEPS:-$CFG_MAX_STEPS}"
+# Cost caps (X2): nothing defaults. Every launch needs CAP_USD (the hard ceiling on the worst case), STEP_S_EST (the measured
+# seconds per RL step) and max_steps. TRAINER_MIN = ceil(max_steps x STEP_S_EST / 60) + 12 min start-up (measured ~6)
+# + 10 min margin; VLLM_MIN = TRAINER_MIN + 5. The cap check after the cost estimate refuses a worst case above CAP_USD.
+[ -n "${CAP_USD:-}" ] || { echo "REFUSED: CAP_USD is required for every GPU launch (the hard ceiling on the worst case). Nothing launched." >&2; exit 1; }
+[ -n "${STEP_S_EST:-}" ] || { echo "REFUSED: STEP_S_EST (measured seconds per RL step) is required; it has no default. Nothing launched." >&2; exit 1; }
+MAX_STEPS_EFF="${MAX_STEPS:-$CFG_MAX_STEPS}"
+[ -n "$MAX_STEPS_EFF" ] || { echo "REFUSED: max_steps is required (MAX_STEPS or the config) to size the timeouts. Nothing launched." >&2; exit 1; }
 if [ -z "$TRAINER_MIN" ]; then
-  if [ -n "$MAX_STEPS_EFF" ]; then TRAINER_MIN=$(( MAX_STEPS_EFF * STEP_S_EST / 60 + 30 )); else TRAINER_MIN=60; fi
-  echo "TIMEOUT: trainer ${TRAINER_MIN} min = max_steps x STEP_S_EST + 20 min start-up + 10 min (set TRAINER_MIN to override)." >&2
+  TRAINER_MIN=$(( (MAX_STEPS_EFF * STEP_S_EST + 59) / 60 + 12 + 10 ))
+  echo "TIMEOUT: trainer ${TRAINER_MIN} min = ceil(max_steps ${MAX_STEPS_EFF} x STEP_S_EST ${STEP_S_EST}s / 60) + 12 min start-up + 10 min margin (set TRAINER_MIN to override)." >&2
 fi
 VLLM_MIN="${VLLM_MIN:-$(( TRAINER_MIN + 5 ))}"
 echo "TIMEOUT: vLLM ${VLLM_MIN} min (trainer + 5 min)." >&2
-if [ -n "$MAX_STEPS_EFF" ]; then
-  NEED_MIN=$(( MAX_STEPS_EFF * STEP_S_EST / 60 + 20 ))
-  [ "$NEED_MIN" -le "$TRAINER_MIN" ] || echo "WARN: max_steps=$MAX_STEPS_EFF x STEP_S_EST=${STEP_S_EST}s + 20 min start-up = ~${NEED_MIN} min, above TRAINER_MIN=${TRAINER_MIN}: the trainer may time out before its last step (raise TRAINER_MIN, or set STEP_S_EST to the measured step time)." >&2
-fi
 VLLM_IMAGE_USER="${VLLM_IMAGE:-}"   # optional override; set_vllm resolves the locked image per flavor unless it is given
 # Compile caches (compile_cache.sh): the key is image digest + flavor + architecture, never the weights. The architecture
 # is the model family's name; a different model size needs its own MODEL_ARCH.
@@ -178,7 +179,7 @@ echo "MAX COST: ${TRAINER_MIN}/60 x \$${TRAINER_RATE}/h (trainer ${TRAINER_FLAVO
 GUARD_VLLM_RATE="$VLLM_RATE"; for f in $VLLM_FALLBACK_FLAVORS; do r="${VLLM_RATE_SET:-$(flavor_rate "$f")}"; GUARD_VLLM_RATE=$(python3 -c "print(max($GUARD_VLLM_RATE,$r))"); done
 GUARD_COST=$(python3 -c "print(round($TRAINER_MIN/60*$TRAINER_RATE+$VLLM_MIN/60*$GUARD_VLLM_RATE,2))")
 # CAP_USD: hard ceiling on the worst case (including every vLLM fallback flavor) before anything launches.
-if [ -n "${CAP_USD:-}" ] && python3 -c "import sys; sys.exit(0 if $GUARD_COST > $CAP_USD else 1)"; then
+if python3 -c "import sys; sys.exit(0 if $GUARD_COST > $CAP_USD else 1)"; then
   echo "REFUSED: worst-case \$$GUARD_COST (with fallbacks: ${VLLM_FALLBACK_FLAVORS:-none}) is above CAP_USD=$CAP_USD. Nothing launched." >&2; exit 1
 fi
 spend_guard_check "$GUARD_COST"
@@ -239,7 +240,7 @@ launch() { # name cmd...   (prints the job id on stdout; on failure, anything it
   if [ -z "$id" ]; then
     # Never continue with an unknown id: the job may exist. Find it by its unique name and cancel it.
     echo "launch of $name: no job id in the output (full output in $LAUNCH_LOG). Looking for a job named ${TAG}-${name}:" >&2
-    listed="$(script -qc "timeout 60 uvx --from 'huggingface_hub>=1.8.0' hf jobs ps" /dev/null 2>/dev/null | strip_ansi | tr -d '\r' | grep -F "${TAG}-${name}" || true)"
+    listed="$(script -qc "timeout -k 5 60 uvx --from 'huggingface_hub>=1.8.0' hf jobs ps" /dev/null 2>/dev/null | strip_ansi | tr -d '\r' | grep -F "${TAG}-${name}" || true)"
     oids="$(printf '%s\n' "$listed" | grep -Eo '[0-9a-f]{24}' | sort -u || true)"
     if [ -n "$oids" ]; then
       echo "POSSIBLE ORPHAN: cancelling $oids (named ${TAG}-${name})" >&2

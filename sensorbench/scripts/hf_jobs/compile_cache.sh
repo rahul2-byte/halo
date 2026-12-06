@@ -55,7 +55,7 @@ cmd_restore() {
   key="$(key_for)" || return 0
   remote="caches/$key.tar.gz"
   tmp="$(mktemp -d)" || { warn "mktemp failed"; return 0; }
-  if ! timeout "$TMO" "$HF" download "$CACHE_REPO" "$remote" --repo-type dataset --local-dir "$tmp" >/dev/null 2>&1; then
+  if ! timeout -k 5 "$TMO" "$HF" download "$CACHE_REPO" "$remote" --repo-type dataset --local-dir "$tmp" >/dev/null 2>&1; then
     echo "compile cache: miss $key"
     rm -rf "$tmp"; return 0
   fi
@@ -89,8 +89,8 @@ cmd_save() {
     warn "tar failed for $key"; rm -rf "$tmp"; return 0
   fi
   # The private store repo is created on first save; a repo that exists already is not an error.
-  timeout "$TMO" "$HF" repos create "$CACHE_REPO" --repo-type dataset --private --exist-ok >/dev/null 2>&1 || true
-  if timeout "$TMO" "$HF" upload "$CACHE_REPO" "$tmp/$key.tar.gz" "$remote" --repo-type dataset --private >/dev/null 2>&1; then
+  timeout -k 5 "$TMO" "$HF" repos create "$CACHE_REPO" --repo-type dataset --private --exist-ok >/dev/null 2>&1 || true
+  if timeout -k 5 "$TMO" "$HF" upload "$CACHE_REPO" "$tmp/$key.tar.gz" "$remote" --repo-type dataset --private >/dev/null 2>&1; then
     echo "compile cache: saved $key (${size_mb} MB)"
   else
     warn "upload failed for $key (job continues)"

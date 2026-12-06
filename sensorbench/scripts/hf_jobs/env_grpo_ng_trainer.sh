@@ -10,7 +10,7 @@ set -euo pipefail
 cancel_vllm_on_exit() {
   [ -n "${VLLM_JOB_ID:-}" ] || return 0
   echo "trainer exit: cancelling the vLLM job $VLLM_JOB_ID" >&2
-  timeout 30 hf jobs cancel "$VLLM_JOB_ID" >/dev/null 2>&1 \
+  timeout -k 5 30 hf jobs cancel "$VLLM_JOB_ID" >/dev/null 2>&1 \
     || echo "trainer exit: cancel of $VLLM_JOB_ID failed; the vLLM job's own watchdog ends it" >&2
 }
 trap cancel_vllm_on_exit EXIT

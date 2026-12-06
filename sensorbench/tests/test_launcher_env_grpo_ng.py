@@ -137,6 +137,8 @@ def base_env(d, **extra):
         "SPEND_GUARD_OFFLINE": "1",
         "STUB_SNAPSHOT_SHA": SNAPSHOT,
         "STUB_SNAPSHOT_COMMIT": COMMIT,
+        "CAP_USD": "10",      # the worst case for the smoke run is about $8: the cap never refuses these tests
+        "STEP_S_EST": "750",  # required, no default (X2)
     }
     env.update({k: str(v) for k, v in extra.items()})
     return env
@@ -180,8 +182,8 @@ def test_dry_run_accepts_smoke_config_with_no_fallback_and_warns_on_trainer_time
     assert r.returncode == 0, r.stderr
     assert "DRY RUN, nothing launched" in r.stdout
     assert "vLLM fallbacks if refused (trainer-first only): none" in r.stdout
-    # The timeout is sized from the steps (W2d): 5 x 750 s + 20 min start-up + 10 min = 92 min, and vLLM gets 5 more.
-    assert "TIMEOUT: trainer 92 min" in r.stderr and "TIMEOUT: vLLM 97 min" in r.stderr, r.stderr
+    # X2: ceil(5 x 750 s / 60) = 63 min + 12 min start-up + 10 min margin = 85 min; vLLM gets 5 more.
+    assert "TIMEOUT: trainer 85 min" in r.stderr and "TIMEOUT: vLLM 90 min" in r.stderr, r.stderr
     assert calls(env_dir) == []
 
 
@@ -218,7 +220,7 @@ def test_no_vllm_fallback_by_default(env_dir):
 
 def test_fallback_flavor_is_tried_only_when_named(env_dir):
     r = run_launcher(env_dir, [SMOKE], LAUNCH_ORDER="trainer-first", STUB_PIN_VLLM="1",
-                     VLLM_FALLBACK_FLAVORS="h200", timeout=60)
+                     VLLM_FALLBACK_FLAVORS="h200", CAP_USD="20", timeout=60)  # worst case with h200 is ~$11.4
     assert r.returncode == 1
     assert len(launched(env_dir, "-vllm")) == 2
 
@@ -519,3 +521,20 @@ def test_launch_refused_when_the_pass_names_another_commit(env_dir):
     r = run_launcher(env_dir, [SMOKE], DRY_RUN="1")
     assert r.returncode != 0, r.stdout
     assert "commit" in (r.stdout + r.stderr) and "REFUSED" in (r.stdout + r.stderr), r.stdout + r.stderr
+
+
+def test_a_gpu_launch_is_refused_without_cap_usd(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", CAP_USD="")
+    assert r.returncode != 0 and "CAP_USD is required" in r.stderr, r.stderr
+    assert calls(env_dir) == []
+
+
+def test_a_gpu_launch_is_refused_without_step_s_est(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", STEP_S_EST="")
+    assert r.returncode != 0 and "STEP_S_EST" in r.stderr and "no default" in r.stderr, r.stderr
+
+
+def test_a_worst_case_above_cap_usd_is_refused(env_dir):
+    r = run_launcher(env_dir, [SMOKE], DRY_RUN="1", CAP_USD="1")
+    assert r.returncode != 0 and "above CAP_USD" in r.stderr, r.stderr
+    assert calls(env_dir) == []

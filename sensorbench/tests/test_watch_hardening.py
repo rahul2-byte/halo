@@ -54,7 +54,7 @@ def test_a_hung_cancel_is_unverified_within_bounded_time(tmp_path):
 def test_the_hf_wrapper_defaults_to_60_seconds_and_cancels_to_30(tmp_path):
     # The shipped defaults, not a stub: the bound is in the command line the wrapper runs.
     text = (HF_JOBS / "common.sh").read_text()
-    assert 'timeout "${HF_TIMEOUT:-60}" uvx' in text
+    assert 'timeout -k 5 "${HF_TIMEOUT:-60}" uvx' in text  # a hung hf ignores TERM: KILL 5 s later
     assert 'HF_TIMEOUT="${CANCEL_TIMEOUT:-30}" hf jobs cancel' in (HF_JOBS / "job_watch.sh").read_text()
 
 
@@ -124,24 +124,61 @@ def test_the_trainer_exit_trap_cancels_the_vllm_job_it_was_given(tmp_path):
     assert hf_log.read_text() == ""
 
 
-def test_the_vllm_job_ends_its_server_when_the_trainer_alias_stays_down(tmp_path):
+def _watchdog(tmp_path, vllm_body, **env_over):
+    """Runs vllm_serve_job.sh with a stub server (vllm_body runs after its echo). Returns (result, watch log, seconds)."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     (bin_dir / "hf").write_text("#!/bin/sh\nexit 0\n")
     (bin_dir / "hf").chmod(0o755)
-    (bin_dir / "vllm").write_text("#!/bin/sh\necho serving \"$@\"\nexec sleep 60\n")  # exec: the server is this process
+    (bin_dir / "vllm").write_text("#!/bin/sh\necho serving \"$@\"\n" + vllm_body)
     (bin_dir / "vllm").chmod(0o755)
-    save_log = tmp_path / "wrapper.log"
+    log = tmp_path / "wrapper.log"
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", HF_BIN=str(bin_dir / "hf"),
                CACHE_REPO="o/r", COMPILE_CACHE_BASE=str(tmp_path / "cache"), IMAGE="x", GPU_FLAVOR="rtx-pro-6000",
-               MODEL_ARCH="m", HEALTH_CMD="true", ALIAS_CMD="false", DEADMAN_PERIOD_S="0.1", DEADMAN_FIRST_S="0",
-               COMPILE_SAVE_LOG=str(save_log))
+               MODEL_ARCH="m", HEALTH_CMD="true", HF_NETWORK_GROUP_PREFIX="job-", DEADMAN_PERIOD_S="0.1",
+               DEADMAN_DOWN_S="1", COMPILE_SAVE_LOG=str(tmp_path / "save.log"), DEADMAN_LOG=str(log))
+    env.update(env_over)
     start = time.time()
     r = subprocess.run(["bash", str(HF_JOBS / "vllm_serve_job.sh"), "m", "--port", "8000"], env=env,
                        capture_output=True, text=True, timeout=60)
-    assert time.time() - start < 30, "the dead-man must end the server, not wait for the stub's sleep"
+    return r, log.read_text(), time.time() - start
+
+
+def _alias_probe(tmp_path, trainer_probe):
+    """ALIAS_CMD stand-in: resolves this job's own alias (vllm) and runs trainer_probe for the trainer alias."""
+    script = tmp_path / "alias.sh"
+    script.write_text('#!/bin/sh\n[ "$1" = vllm ] && exit 0\n' + trainer_probe)
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_a_failed_self_test_disables_the_watchdog_and_never_kills(tmp_path):
+    # The self-test probes this job's own alias; a probe that fails disables the watchdog (loud line), never a kill.
+    r, log, _ = _watchdog(tmp_path, "sleep 2\nexit 0\n", ALIAS_CMD="false")
+    assert r.returncode == 0, r.stderr
+    assert "DISABLED" in log and "SIGTERM" not in log, log
+
+
+def test_no_network_prefix_disables_the_watchdog(tmp_path):
+    r, log, _ = _watchdog(tmp_path, "sleep 2\nexit 0\n", HF_NETWORK_GROUP_PREFIX="")
+    assert r.returncode == 0, r.stderr
+    assert "DISABLED" in log and "SIGTERM" not in log, log
+
+
+def test_the_server_ends_once_the_trainer_alias_was_seen_and_stays_gone(tmp_path):
+    count = tmp_path / "count"
+    probe = _alias_probe(tmp_path, f'n=$(cat "{count}" 2>/dev/null || echo 0); echo $((n+1)) > "{count}"\n[ "$n" -lt 2 ]\n')
+    r, log, elapsed = _watchdog(tmp_path, "exec sleep 60\n", ALIAS_CMD=probe)  # exec: the server is this process
+    assert elapsed < 30, "the server must end once the alias has been gone for DEADMAN_DOWN_S, not wait for the sleep"
     assert r.returncode != 0, "the server was ended, so the job exits non-zero"
-    assert "dead-man" in save_log.read_text(), save_log.read_text()
+    assert "SIGTERM" in log, log
+
+
+def test_a_trainer_that_was_never_seen_is_left_to_the_job_timeouts(tmp_path):
+    probe = _alias_probe(tmp_path, "exit 1\n")
+    r, log, _ = _watchdog(tmp_path, "sleep 2\nexit 0\n", ALIAS_CMD=probe)
+    assert r.returncode == 0, r.stderr
+    assert "SIGTERM" not in log and "DISABLED" not in log, log
 
 
 def test_the_launcher_header_documents_the_systemd_run_line_with_a_stop_budget():
