@@ -21,6 +21,8 @@ HALO_OVERLAY=(
   halo/trainers/grpo/phase_timing.py
   halo/trainers/grpo/rollout/push_parity.py
   halo/trainers/grpo/environmental/rollout_metrics.py
+  halo/trainers/grpo/environmental/async_rollouts.py
+  halo/trainers/grpo/online.py
   halo/environments/rollouts/episode_loop.py
   halo/environments/episodes/messages.py
   halo/environments/episodes/truncation_causes.py
@@ -50,6 +52,20 @@ if [ -n "$DIRTY" ]; then
   fi
   echo "WARNING: SB_ALLOW_DIRTY=1: shipping commit ${COMMIT:0:12} without these uncommitted edits:" >&2
   sed 's/^/  /' <<<"$DIRTY" >&2
+fi
+
+# Guard: a halo/ file that differs from v1.3.0 in the shipped commit must be in HALO_OVERLAY, or the job silently runs the
+# image's v1.3.0 copy against our changed code (f49bb7ed). gated_delta_backward.py is the one halo/ entry shipped by SHIP itself.
+git rev-parse --verify -q "v1.3.0^{commit}" >/dev/null || { echo "REFUSED: tag v1.3.0 is missing; cannot check the Halo overlay" >&2; exit 1; }
+UNSHIPPED_HALO=""
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  case " ${HALO_OVERLAY[*]} halo/kernels/gated_delta_backward.py " in *" $f "*) ;; *) UNSHIPPED_HALO+="$f"$'\n' ;; esac
+done < <(git diff --name-only v1.3.0 "$COMMIT" -- halo/)
+if [ -n "$UNSHIPPED_HALO" ]; then
+  echo "REFUSED: these halo/ files differ from v1.3.0 in commit ${COMMIT:0:12} but are not in HALO_OVERLAY (push_code.sh), so the job would run the image's v1.3.0 copy. Add them to HALO_OVERLAY or revert them:" >&2
+  sed 's/^/  /' <<<"$UNSHIPPED_HALO" >&2
+  exit 1
 fi
 
 STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
