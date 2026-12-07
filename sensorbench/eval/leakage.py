@@ -28,6 +28,7 @@ TRAIN_POOL_GLOBS = (
     "data/final_mix/**/*.jsonl", "data/final_mix/q35/*.jsonl",                             # every SFT mix (q35 explicit)
     "data/rl_c2/pool/rl_c2_pool.jsonl", "data/rl_c2/cand/*.jsonl", "data/rl_c2/cand/*.tar",  # RL c2 pool + candidates
     "data/rl_c2/dataset/train.parquet", "data/rl_c2/dataset/files.tar",                    # RL c2 dataset (c2-rem is a subset)
+    "data/rl_c3/pool/rl_c3_pool.jsonl", "data/rl_c3/pool/files_rl_c3.tar",                 # RL c3 pool (build_rl_c3_pool.py)
     "data/sensorbench_v2/**/*.jsonl", "data/sensorbench_v2/*.tar",
     "data/sensorbench_v3/**/*.jsonl", "data/sensorbench_v3/*.tar",
     "data/glm_traces/**/*.jsonl", "data/hard/v1/*.jsonl", "../data/teacher_q35/*.jsonl",
