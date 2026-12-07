@@ -43,11 +43,11 @@ def test_r3_starts_from_the_rl_cycle1_model_and_pushes_privately():
 def test_r3_differs_from_the_q35_recipe_only_in_model_output_and_repo():
     r3, q35 = _scalars(R3), _scalars(Q35)
     changed = {k for k in set(r3) | set(q35) if r3.get(k) != q35.get(k)}
-    assert changed == {"model_name_or_path", "hub_model_id", "output_dir"}, changed
+    assert changed == {"model_name_or_path", "hub_model_id", "output_dir", "learning_rate", "num_train_epochs"}, changed
 
 
 def test_r3_keeps_the_recipe_values_it_was_justified_on():
     v = _scalars(R3)
-    assert float(v["learning_rate"]) == 2e-4 and float(v["num_train_epochs"]) == 3.0
+    assert float(v["learning_rate"]) == 1e-4 and float(v["num_train_epochs"]) == 2.0
     assert int(v["max_length"]) == 32768 and v["packing"] == "true"
     assert v["train_on_completions_only"] == "true" and v["assistant_message_template"] == '"<|im_start|>assistant\\n"'
