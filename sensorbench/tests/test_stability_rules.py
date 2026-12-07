@@ -21,6 +21,7 @@ HF_JOBS = SCRIPTS / "hf_jobs"
 WHITE_RUNS = ROOT.parent / "runs"
 C1_LOG = WHITE_RUNS / "q35_rl_c1_trainer.log"
 C2_LOG = WHITE_RUNS / "q35_rl_c2_trainer.log"
+C3_PILOT_LOG = WHITE_RUNS / "q35_rl_c3_pilot_trainer.peek.log"
 C2_YAML = ROOT / "examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-rl-c2.yaml"
 C2B_YAML = ROOT / "examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-rl-c2b.yaml"
 PPO_LINE = "seam[PPO_OLD_LOGPS_KEY] = torch.where(corrected, sampling_logps, logps)"
@@ -406,3 +407,75 @@ def test_the_trainer_logs_the_ids_line_the_rule_parses():
         "7", "0a1b2c3d,4e5f6a7b")
     trainer = (ROOT / "halo/trainers/grpo/environmental/trainer.py").read_text()
     assert "self._log_trained_prompt_ids(expanded_prompts)" in trainer
+
+
+def _step(entropy, grad_norm="0.5", objective="0.85", gen_tokens="1500"):
+    return {"entropy": entropy, "grad_norm": grad_norm, "reward/objective": objective,
+            "episode/generation_tokens": gen_tokens}
+
+
+def _watch_replay(log, tmp_path):
+    return sr.watch(log, tmp_path / "state.json", tmp_path / "out.json")
+
+
+def test_zero_grad_step_is_skipped_in_the_baseline():
+    by = {1: _step("0.24"), 2: _step("0.0", grad_norm="0"), 3: _step("0.24")}
+    chosen = sr.select_baseline_steps(by)
+    assert chosen == [by[1], by[3]]
+    assert sr.baseline_from_steps(chosen)["entropy"] == pytest.approx(0.24)
+
+
+def test_baseline_extends_to_later_valid_steps_when_only_one_of_steps_1_to_3_is_valid():
+    by = {1: _step("0.20"), 2: _step("0", grad_norm="0"), 3: _step("0", grad_norm="0"), 4: _step("0.22"),
+          5: _step("0.24")}
+    assert sr.select_baseline_steps(by) == [by[1], by[4], by[5]]
+    assert sr.select_baseline_steps({s: by[s] for s in (1, 2, 3, 4)}) is None
+
+
+def test_zero_entropy_step_is_skipped_in_a_window():
+    base = {"entropy": 0.24}   # limit 0.36
+    window = [_step("0.40"), _step("0", grad_norm="0.4"), _step("0.40")]
+    assert any(r.startswith("entropy mean 0.400") for r in sr.check_window(window, base))
+    assert sr.check_window([_step("0.30"), _step("0", grad_norm="0.4"), _step("0.30")], base) == []
+    assert any(r.startswith("entropy mean") for r in sr.check_window([_step("0.40")] * 3, base))
+
+
+def test_window_of_only_degenerate_steps_skips_relative_rules_and_keeps_zero_progress():
+    window = [_step("0", grad_norm="0")] * 3
+    assert sr.check_window(window, {"entropy": 0.1, "objective": 0.9}) == ["zero progress: grad_norm 0 on all 3 steps"]
+
+
+def test_watch_starts_no_window_before_a_baseline_exists(tmp_path):
+    log = tmp_path / "t.log"
+    log.write_text("\n".join(f"PHASE step={n + 1} name=sync\n{{'loss': '0', 'grad_norm': '0', 'entropy': '0'}}"
+                             for n in range(1, 8)))
+    rc, lines = sr.watch(log, tmp_path / "s.json", tmp_path / "o.json")
+    assert rc == 0 and any("no baseline yet" in ln for ln in lines)
+    assert json.loads((tmp_path / "s.json").read_text()).get("checked_through", 0) == 0
+
+
+def test_replay_c3_pilot_with_a_degenerate_step_2_never_stops(tmp_path):
+    """Regression case: step 2 of the c3 pilot is a fully degenerate batch (grad_norm 0, entropy 0). Counting it set the
+    baseline to 0.160 and the limit to the 0.25 floor, so the unfixed watch stopped at step 6 with "entropy mean 0.253 >
+    0.250". Without that step the baseline is 0.240 and the limit 0.359."""
+    assert C3_PILOT_LOG.exists(), f"missing replay log {C3_PILOT_LOG}"
+    steps, _ = steps_of(C3_PILOT_LOG)
+    assert not sr.is_valid_step(dict(steps)[2])
+    rc, lines = _watch_replay(C3_PILOT_LOG, tmp_path)
+    assert rc == 0, lines
+    assert not (tmp_path / "out.json").exists()
+    assert json.loads((tmp_path / "state.json").read_text())["baseline"]["entropy"] == pytest.approx(0.240, abs=0.002)
+
+
+def test_replay_c2_collapse_still_stops_at_step_15_through_the_watch(tmp_path):
+    assert C2_LOG.exists(), f"missing replay log {C2_LOG}"
+    rc, lines = _watch_replay(C2_LOG, tmp_path)
+    assert rc == 3, lines
+    assert json.loads((tmp_path / "out.json").read_text())["step"] == 15
+
+
+def test_replay_c1_stable_run_never_stops_through_the_watch(tmp_path):
+    assert C1_LOG.exists(), f"missing replay log {C1_LOG}"
+    rc, lines = _watch_replay(C1_LOG, tmp_path)
+    assert rc == 0, lines
+    assert not (tmp_path / "out.json").exists()

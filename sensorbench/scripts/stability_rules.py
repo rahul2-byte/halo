@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 
 # ---- thresholds (named constants; the replay tests pin their behaviour on the real c1 and c2 logs) ----
+BASELINE_STEPS = 3               # the baseline averages the first 3 valid steps
+BASELINE_MIN_IN_FIRST = 2        # fewer valid steps than this among steps 1-3 extends the baseline to later valid steps
 CHECK_EVERY = 3                  # run check_window every 3 completed steps (also the save_steps ceiling)
 WINDOW = 3                       # the last 3 completed steps
 ENTROPY_ABS_FLOOR = 0.25         # entropy limit = max(ENTROPY_ABS_FLOOR, ENTROPY_BASELINE_MULT x baseline entropy)
@@ -237,9 +239,28 @@ def baseline_from_steps(ds: list[dict]) -> dict:
     return out
 
 
+def is_valid_step(d: dict) -> bool:
+    """A step that trained tokens: grad_norm and entropy are both non-zero (a fully degenerate batch logs zero for both).
+    A missing key is not zero, so a metric dict without them stays valid."""
+    return _num(d.get("grad_norm")) != 0 and _num(d.get("entropy")) != 0
+
+
+def select_baseline_steps(by_step: dict[int, dict]) -> list[dict] | None:
+    """The metric dicts the baseline averages, or None while the log holds too few valid steps. The valid steps among
+    steps 1-3 when at least BASELINE_MIN_IN_FIRST of them exist; otherwise the first BASELINE_STEPS valid steps of the log."""
+    if not all(s in by_step for s in (1, 2, 3)):
+        return None
+    first = [by_step[s] for s in (1, 2, 3) if is_valid_step(by_step[s])]
+    if len(first) >= BASELINE_MIN_IN_FIRST:
+        return first
+    later = [by_step[s] for s in sorted(by_step) if is_valid_step(by_step[s])][:BASELINE_STEPS]
+    return later if len(later) == BASELINE_STEPS else None
+
+
 def check_window(metrics: list[dict], baseline: dict | None) -> list[str]:
-    """Violations in the last WINDOW completed steps. Continuous signals use the window mean; is_ratio_max needs every
-    step at the cap; a missing key skips its rule (it never stops a run by itself)."""
+    """Violations in the last WINDOW completed steps. Continuous signals use the window mean over the valid steps
+    (is_valid_step); is_ratio_max needs every valid step at the cap; a missing key skips its rule (it never stops a run
+    by itself). The non-finite and zero-progress rules read all steps."""
     if len(metrics) != WINDOW:
         raise ValueError(f"check_window needs the last {WINDOW} steps, got {len(metrics)}")
     base = baseline or {}   # no baseline yet: only the absolute limits apply
@@ -250,31 +271,32 @@ def check_window(metrics: list[dict], baseline: dict | None) -> list[str]:
             if v is not None and not math.isfinite(v):
                 out.append(f"non-finite {key} ({d.get(key)})")
                 break
-    ent = _vals(metrics, "entropy")
-    if None not in ent:
+    valid = [d for d in metrics if is_valid_step(d)]
+    ent = _vals(valid, "entropy")
+    if ent and None not in ent:
         limit = max(ENTROPY_ABS_FLOOR, ENTROPY_BASELINE_MULT * base["entropy"]) if "entropy" in base else ENTROPY_ABS_FLOOR
         if _mean(ent) > limit:
             out.append(f"entropy mean {_mean(ent):.3f} > {limit:.3f}")
-    tr = _vals(metrics, "episode/truncation_rate")
-    if None not in tr and _mean(tr) > TRUNCATION_MAX:
+    tr = _vals(valid, "episode/truncation_rate")
+    if tr and None not in tr and _mean(tr) > TRUNCATION_MAX:
         out.append(f"truncation_rate mean {_mean(tr):.3f} > {TRUNCATION_MAX}")
-    ratio = _vals(metrics, "sampling/is_ratio_max")
-    if None not in ratio and all(r >= IS_AT_CAP_FRAC * IS_RATIO_CAP for r in ratio):
+    ratio = _vals(valid, "sampling/is_ratio_max")
+    if ratio and None not in ratio and all(r >= IS_AT_CAP_FRAC * IS_RATIO_CAP for r in ratio):
         out.append(f"is_ratio_max at the {IS_RATIO_CAP:g} cap on all {WINDOW} steps")
-    lr = _vals(metrics, "sampling/logratio_mean")
-    if None not in lr:
+    lr = _vals(valid, "sampling/logratio_mean")
+    if lr and None not in lr:
         limit = max(LOGRATIO_FLOOR, base["logratio"] - LOGRATIO_DROP_MAX) if "logratio" in base else LOGRATIO_FLOOR
         if _mean(lr) < limit:
             out.append(f"logratio_mean mean {_mean(lr):.4f} < {limit:.4f}")
-    ob = _vals(metrics, "reward/objective")
-    if None not in ob and "objective" in base and base["objective"] - _mean(ob) >= OBJECTIVE_DROP_MAX:
+    ob = _vals(valid, "reward/objective")
+    if ob and None not in ob and "objective" in base and base["objective"] - _mean(ob) >= OBJECTIVE_DROP_MAX:
         out.append(f"objective mean {_mean(ob):.3f} fell {base['objective'] - _mean(ob):.3f} below baseline {base['objective']:.3f}")
-    gt = _vals(metrics, "episode/generation_tokens")
+    gt = _vals(valid, "episode/generation_tokens")
     cap = GEN_TOKENS_MULT * base["gen_tokens"] if "gen_tokens" in base else GEN_TOKENS_ABS_CAP
-    if None not in gt and _mean(gt) > cap:
+    if gt and None not in gt and _mean(gt) > cap:
         out.append(f"generation_tokens mean {_mean(gt):.0f} > {cap:.0f}")
-    et = _vals(metrics, "episode/empty_turns")
-    if None not in et and _mean(et) > EMPTY_TURNS_MAX:
+    et = _vals(valid, "episode/empty_turns")
+    if et and None not in et and _mean(et) > EMPTY_TURNS_MAX:
         out.append(f"empty_turns mean {_mean(et):.3f} > {EMPTY_TURNS_MAX}")
     gn = _vals(metrics, "grad_norm")
     zg = _vals(metrics, "sampling/zero_gradient_round")
@@ -311,16 +333,21 @@ def watch(log: Path, state_path: Path, out_path: Path) -> tuple[int, list[str]]:
         return 0, ["stability: no completed steps in the log yet"]
     state["seen"] = True
     state["blind_checks"] = 0
-    if "baseline" not in state and all(s in by_step for s in (1, 2, 3)):
-        state["baseline"] = baseline_from_steps([by_step[1], by_step[2], by_step[3]])
-        lines.append(f"stability baseline from steps 1-3: {state['baseline']}")
-    base = state.get("baseline")   # None until this run's steps 1-3 are logged: no relative rule runs before that
+    if "baseline" not in state:
+        first = select_baseline_steps(by_step)
+        if first is not None:
+            state["baseline"] = baseline_from_steps(first)
+            lines.append(f"stability baseline from the first valid steps: {state['baseline']}")
+    base = state.get("baseline")   # None until the run logs enough valid steps: no window is checked before that
     checked = int(state.get("checked_through", 0))
     last = max(by_step)
     rc = 0
     for c in range(CHECK_EVERY, last + 1, CHECK_EVERY):
         if c <= checked:
             continue
+        if base is None:
+            lines.append(f"stability step {c}: no baseline yet; window not started")
+            break
         window = [c - 2, c - 1, c]
         if not all(s in by_step for s in window):
             lines.append(f"stability step {c}: window {window} not complete in this log; skipped")
