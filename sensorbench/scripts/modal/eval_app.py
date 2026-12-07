@@ -138,7 +138,7 @@ def _commit(vol: modal.Volume, what: str) -> None:
 def run_eval(model: str, eval_args: list[str], env: dict) -> dict:
     t0 = time.time()
     full_env = {**os.environ, **env, "HF_HOME": f"{CACHE}/hf", "HF_HUB_CACHE": f"{CACHE}/hf/hub", "LORA_DIR": f"{CACHE}/sb_lora",
-                "HF_HUB_DISABLE_XET": "1", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HUB_DOWNLOAD_TIMEOUT": "60",
+                "HF_HUB_DISABLE_XET": env.get("HF_HUB_DISABLE_XET", "1"), "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HUB_DOWNLOAD_TIMEOUT": "60",
                 "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
                 "VLLM_CACHE_ROOT": f"{VCACHE}/{GPU}/vllm", "TORCHINDUCTOR_CACHE_DIR": f"{VCACHE}/{GPU}/inductor",
                 "CONTAINER_START_EPOCH": repr(_CONTAINER_START)}
@@ -176,6 +176,10 @@ def main():
     # The container re-imports this file without TIMEOUT_MIN, so its own MODAL_TIMEOUT_S would be the 60 s fallback.
     env["MODAL_TIMEOUT_S"] = str(MODAL_TIMEOUT_S)
     env["SB_SANDBOX_SLOTS"] = str(SANDBOX_SLOTS)  # read by run_eval (default of --sandbox_slots)
+    # EVAL_HF_XET=1 turns the Hub xet path on for the download. Default 0 keeps HF_HUB_DISABLE_XET=1 for every other model.
+    # Why: the r3 merged shard failed with xet off (peer closed at 73413 of 3990429408 bytes) and downloaded in 22 s with xet on.
+    if os.environ.get("EVAL_HF_XET") == "1":
+        env["HF_HUB_DISABLE_XET"] = "0"
     print(f"[modal] cpu={EVAL_CPU} cores, sandbox slots={SANDBOX_SLOTS}", flush=True)
     if env.get("ITEMS_TAR") and "DATA_REPO" not in env:
         env["DATA_REPO"] = "rahulsingh22/sensorbench"
