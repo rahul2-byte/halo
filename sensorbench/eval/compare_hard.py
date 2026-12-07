@@ -61,6 +61,27 @@ def cause(ep: dict) -> str:
     return "no answer: other"
 
 
+def cut_off(ep: dict) -> bool:
+    """An episode with at least one assistant reply cut at max_tokens (finish_reason 'length')."""
+    return any(m.get("role") == "assistant" and m.get("finish_reason") == "length" for m in ep.get("messages") or [])
+
+
+def answer_metrics(eps: list[dict]) -> dict:
+    """Answer-level metrics (percent). accuracy = recall = correct / all episodes; precision = correct / answered
+    (answered = a parseable FINAL_ANSWER, format_ok); coverage = answered / all; cutoff = episodes with a reply cut at
+    max_tokens / all. precision is None when nothing was answered."""
+    n = len(eps)
+    if not n:
+        return {"n": 0}
+    correct = sum(1 for e in eps if e.get("objective", 0) >= 1)
+    answered = sum(1 for e in eps if e.get("format_ok"))
+    cut = sum(1 for e in eps if cut_off(e))
+    return {"n": n, "correct": correct, "answered": answered, "cut_off": cut,
+            "accuracy": round(100 * correct / n, 2), "recall": round(100 * correct / n, 2),
+            "precision": round(100 * correct / answered, 2) if answered else None,
+            "coverage": round(100 * answered / n, 2), "cutoff_pct": round(100 * cut / n, 2)}
+
+
 def episode_stats(eps: list[dict]) -> dict:
     n = len(eps)
     if not n:
@@ -81,6 +102,7 @@ def episode_stats(eps: list[dict]) -> dict:
         "completion_tokens_mean": round(statistics.mean(e.get("completion_tokens", 0) or 0 for e in eps)),
         "reasoning_tokens_mean": round(statistics.mean(e.get("reasoning_tokens", 0) or 0 for e in eps)),
         "causes": dict(Counter(cause(e) for e in eps if e["objective"] < 1).most_common()),
+        "answers": answer_metrics(eps),
     }
 
 
@@ -147,12 +169,60 @@ def mcnemar_exact(b: int, c: int) -> float:
     return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n)
 
 
-def paired(a: list[dict], b: list[dict], items: dict[str, dict], rng: random.Random) -> dict:
-    """A minus B on the items both ran; per-stratum diffs with item-level bootstrap CIs (points, 0-100)."""
+RATIO_METRICS = {"precision": ("correct", "answered"), "coverage": ("answered", "n"), "cutoff": ("cut_off", "n")}
+
+
+def item_counts(eps: list[dict]) -> dict[str, dict[str, int]]:
+    """id -> episode counts over its seeds: n, correct, answered, cut_off."""
+    out: dict[str, dict[str, int]] = defaultdict(lambda: {"n": 0, "correct": 0, "answered": 0, "cut_off": 0})
+    for e in eps:
+        c = out[e["id"]]
+        c["n"] += 1
+        c["correct"] += e.get("objective", 0) >= 1
+        c["answered"] += bool(e.get("format_ok"))
+        c["cut_off"] += cut_off(e)
+    return out
+
+
+def _ratio(counts: list[dict], num: str, den: str) -> float | None:
+    d = sum(c[den] for c in counts)
+    return sum(c[num] for c in counts) / d if d else None
+
+
+def ratio_diff(ca: dict, cb: dict, ids: list[str], num: str, den: str, rng: random.Random,
+               n_boot: int = N_BOOT) -> dict:
+    """A minus B of the pooled ratio sum(num)/sum(den) over `ids` (points), with an item-level paired bootstrap 95% CI.
+    Draws where either side has a zero denominator are skipped (counted in `skipped`)."""
+    a, b = _ratio([ca[i] for i in ids], num, den), _ratio([cb[i] for i in ids], num, den)
+    out = {"a": None if a is None else round(100 * a, 2), "b": None if b is None else round(100 * b, 2),
+           "diff_pts": None if a is None or b is None else round(100 * (a - b), 2), "ci95_pts": [None, None], "skipped": 0}
+    n = len(ids)
+    if not n or out["diff_pts"] is None:
+        return out
+    diffs = []
+    for _ in range(n_boot):
+        pick = [ids[rng.randrange(n)] for _ in range(n)]
+        ra, rb = _ratio([ca[i] for i in pick], num, den), _ratio([cb[i] for i in pick], num, den)
+        if ra is None or rb is None:
+            out["skipped"] += 1
+            continue
+        diffs.append(ra - rb)
+    diffs.sort()
+    if diffs:
+        out["ci95_pts"] = [round(100 * diffs[int(0.025 * len(diffs))], 2), round(100 * diffs[int(0.975 * len(diffs)) - 1], 2)]
+    return out
+
+
+def paired(a: list[dict], b: list[dict], items: dict[str, dict], rng: random.Random,
+           ratio_rng: random.Random | None = None) -> dict:
+    """A minus B on the items both ran; per-stratum diffs with item-level bootstrap CIs (points, 0-100). Accuracy (=
+    recall) uses per-item means; precision, coverage and cut-off are pooled ratios (RATIO_METRICS) with their own
+    paired bootstrap drawn from `ratio_rng`, so the accuracy CIs are unchanged by them."""
     ma, mb = item_means(a), item_means(b)
     common = sorted(set(ma) & set(mb))
     out = {"n_items": len(common)}
     groups = {"all": common}
+    ca, cb = item_counts(a), item_counts(b)
     for i in common:
         groups.setdefault(f"stratum:{items[i]['stratum']}", []).append(i)
     for g, ids in groups.items():
@@ -161,6 +231,8 @@ def paired(a: list[dict], b: list[dict], items: dict[str, dict], rng: random.Ran
         out[g] = {"n": len(ids), "diff_pts": round(100 * sum(d) / len(d), 2) if d else None,
                   "ci95_pts": [round(100 * lo, 2), round(100 * hi, 2)],
                   "items_better": sum(x > 0 for x in d), "items_worse": sum(x < 0 for x in d)}
+        if ratio_rng is not None:
+            out[g]["ratios"] = {k: ratio_diff(ca, cb, ids, num, den, ratio_rng) for k, (num, den) in RATIO_METRICS.items()}
     ea = {(e["id"], e["seed"]): e["objective"] for e in a}
     eb = {(e["id"], e["seed"]): e["objective"] for e in b}
     ks = set(ea) & set(eb)
@@ -199,7 +271,9 @@ def report(items_path: Path, runs: dict[str, Path], baseline: str | None, allow_
         out["models"][name] = m
     rng = random.Random(seed)
     if baseline and baseline in data:
-        out["paired_vs_" + baseline] = {n: paired(data[n], data[baseline], items, rng) for n in data if n != baseline}
+        ratio_rng = random.Random(f"{seed}-ratios")
+        out["paired_vs_" + baseline] = {n: paired(data[n], data[baseline], items, rng, ratio_rng)
+                                        for n in data if n != baseline}
     return out
 
 
@@ -218,6 +292,14 @@ def to_markdown(rep: dict) -> str:
         o = m["overall"]
         L.append(f"| {n} | {o['acc']} | " + " | ".join(f"{m['per_stratum'][s].get('acc')} (n={m['per_stratum'][s].get('n')})" for s in strata)
                  + f" | {o['no_answer_pct']}% | {o['tool_calls_mean']} | {o['code_error_pct']} | {o['sandbox_kills']} ({o['sandbox_kill_pct']}%, {o['sandbox_contention']}) | {o['completion_tokens_mean']} | {o['reasoning_tokens_mean']} | {gate_cell(m['capped_gate'])} |")
+    L += ["", "## Answer metrics (accuracy = recall = correct/all; precision = correct/answered; coverage = answered/all;"
+          " cut-off = episodes with a reply cut at max_tokens / all)", "",
+          "| run | group | n | accuracy (=recall) | precision | coverage | cut-off |", "|---|---|---|---|---|---|---|"]
+    for n, m in models.items():
+        for g, st in [("all", m["overall"])] + [(s, m["per_stratum"][s]) for s in strata]:
+            am = st.get("answers") or {}
+            if am.get("n"):
+                L.append(f"| {n} | {g} | {am['n']} | {am['accuracy']} | {am['precision']} | {am['coverage']} | {am['cutoff_pct']} |")
     L += ["", "## Failure causes (episodes)", ""]
     for n, m in models.items():
         L.append(f"- **{n}**: " + ", ".join(f"{k} {v}" for k, v in m["overall"]["causes"].items()))
@@ -229,6 +311,8 @@ def to_markdown(rep: dict) -> str:
                 for g, d in pr.items():
                     if isinstance(d, dict) and "diff_pts" in d:
                         L.append(f"| {n} | {g} | {d['n']} | {d['diff_pts']} | {d['ci95_pts']} | {d['items_better']} / {d['items_worse']} |")
+                        for k, r in (d.get("ratios") or {}).items():
+                            L.append(f"| {n} | {g}: {k} ({r['a']} vs {r['b']}) | {d['n']} | {r['diff_pts']} | {r['ci95_pts']} | |")
                 if pr.get("mcnemar"):
                     L.append(f"| {n} | McNemar (same-seed episodes {pr['same_seed_episodes']}) | | | p={pr['mcnemar']['p']} | {pr['mcnemar']['a_only']} / {pr['mcnemar']['b_only']} |")
     tpls = sorted({t for m in models.values() for t in m["per_template"]})
