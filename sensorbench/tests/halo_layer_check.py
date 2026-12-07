@@ -97,4 +97,17 @@ e2.step(ids, [""], [{"tool_calls": call(0), "finish_reason": "stop"}])
 st = e2.step(ids, ["x"], [{"tool_calls": call(1), "finish_reason": "stop"}])[0]
 out["forced_with_call"] = {"n_tool_msgs": sum(m.role == "tool" for m in st.trajectory.messages),
                            "last_has_calls": bool(st.trajectory.messages[-1].tool_calls)}
+# no-answer shaping (c3): forced final reply with no FINAL_ANSWER line vs a wrong answer, same tool use
+GOLD = {"files": {}, "answer": {"value": 3, "type": "int", "unit": None, "tol": 0}}
+na = {}
+for name, final in (("no_answer", "I could not finish."), ("wrong", 'FINAL_ANSWER: {"value": 4, "unit": null}'),
+                    ("right", 'FINAL_ANSWER: {"value": 3, "unit": null}')):
+    e3 = make(max_turns=1, final_answer_on_limit=True, efficiency_tool_call_penalty=0.01,
+              efficiency_overlong_penalty=0.2, no_answer_penalty=0.2)
+    ids, _ = e3.reset(["q"], [dict(GOLD)])
+    e3.step(ids, [""], [{"tool_calls": call(0), "finish_reason": "stop"}])
+    st = e3.step(ids, [final], [{"finish_reason": "stop"}])[0]
+    na[name] = {"components": st.trajectory.info.get("reward_components"), "reward": st.reward,
+                "answered": e3.rollout_metrics(st.trajectory).get("outcome/answered")}
+out["no_answer"] = na
 print(json.dumps(out))

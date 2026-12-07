@@ -40,3 +40,18 @@ def overlong_term(*, truncated: bool, penalty: float) -> float:
     if penalty < 0:
         raise ValueError(f"overlong penalty must be >= 0, got {penalty}")
     return -penalty if truncated and penalty else 0.0
+
+
+NO_ANSWER_PENALTY = 0.2  # c3 value: below the worst wrong answer (10 tool turns + forced reply cost 0.11 at 0.01 each)
+
+
+def no_answer_term(*, answered: bool, truncated: bool, penalty: float) -> float:
+    """``-penalty`` for an episode that ended without a parseable FINAL_ANSWER and was not cut short, else 0.0.
+
+    A cut episode already takes ``overlong_term``; this covers the rest (the forced final reply with no answer line, a
+    reply that stops calling tools without answering). Its objective is 0 like a wrong answer's, so without this term
+    giving up ties with guessing. A ``penalty`` below 0 is refused.
+    """
+    if penalty < 0:
+        raise ValueError(f"no-answer penalty must be >= 0, got {penalty}")
+    return -penalty if penalty and not answered and not truncated else 0.0

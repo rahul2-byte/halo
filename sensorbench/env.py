@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from sensorbench import prompts
-from sensorbench.efficiency import CHARS_PER_TOKEN, efficiency_terms, overlong_term
+from sensorbench.efficiency import CHARS_PER_TOKEN, efficiency_terms, no_answer_term, overlong_term
 from sensorbench.grader import episode_stats, format_ok, grade, parse_final_answer
 from sensorbench.tamper import ALL_FLAGS as TAMPER_FLAGS, scan_episode
 from sensorbench.sandbox import (
@@ -294,7 +294,8 @@ if HALO_AVAILABLE:
         DEFAULT_TOOL_ERROR_PENALTY = 0.0
         requires_answer = True
         # reward/tamper: -tamper_penalty on a flagged episode (0.0 otherwise); reward/efficiency_*: sensorbench/efficiency.py
-        SHAPING_COMPONENTS = ("tamper", "efficiency_length", "efficiency_tool_calls", "efficiency_overlong")
+        # reward/no_answer: sensorbench/efficiency.py no_answer_term (shaping only; the objective stays 0 for it)
+        SHAPING_COMPONENTS = ("tamper", "efficiency_length", "efficiency_tool_calls", "efficiency_overlong", "no_answer")
 
         def __init__(
             self,
@@ -319,6 +320,7 @@ if HALO_AVAILABLE:
             efficiency_length_budget_tokens: int = 4096,
             efficiency_tool_call_penalty: float = 0.0,
             efficiency_overlong_penalty: float = 0.0,
+            no_answer_penalty: float = 0.0,
             **kwargs,
         ):
             self.data_root = str(data_root)
@@ -327,6 +329,9 @@ if HALO_AVAILABLE:
             self.efficiency_length_budget_tokens = int(efficiency_length_budget_tokens)
             self.efficiency_tool_call_penalty = float(efficiency_tool_call_penalty)
             self.efficiency_overlong_penalty = float(efficiency_overlong_penalty)
+            self.no_answer_penalty = float(no_answer_penalty)
+            if self.no_answer_penalty < 0:
+                raise ValueError(f"no_answer_penalty must be >= 0, got {no_answer_penalty}")
             # free local tamper rules (sensorbench/tamper.py); None = off, else flagged episodes get shaping -penalty
             self.tamper_penalty = None if tamper_penalty is None else abs(float(tamper_penalty))
             self.tamper_zero_objective = bool(tamper_zero_objective)
@@ -455,7 +460,19 @@ if HALO_AVAILABLE:
             print(f"EPISODE_TIMING wall_s={wall:.1f} turns={trajectory.num_turns} "
                   f"assistant_chars={self._assistant_chars(trajectory)}", flush=True)
             grade_ = self._apply_tamper(trajectory, self._grade_objective(trajectory, context))
-            return self._apply_efficiency(trajectory, grade_)
+            return self._apply_no_answer(trajectory, self._apply_efficiency(trajectory, grade_))
+
+        @staticmethod
+        def _answered(trajectory) -> bool:
+            return bool(trajectory.info.get(COMPLETED_KEY)) and format_ok(trajectory.info.get("final_response"))
+
+        def _apply_no_answer(self, trajectory, grade_: EpisodeGrade) -> EpisodeGrade:
+            if not self.no_answer_penalty:
+                return grade_
+            term = no_answer_term(answered=self._answered(trajectory), truncated=bool(trajectory.truncated),
+                                  penalty=self.no_answer_penalty)
+            return EpisodeGrade(grade_.objective, {**grade_.shaping, "no_answer": term})
+
         def _apply_efficiency(self, trajectory, grade_: EpisodeGrade) -> EpisodeGrade:
             if not (
                 self.efficiency_length_penalty or self.efficiency_tool_call_penalty or self.efficiency_overlong_penalty
@@ -500,6 +517,7 @@ if HALO_AVAILABLE:
         def rollout_metrics(self, trajectory):
             metrics = super().rollout_metrics(trajectory)
             metrics["outcome/format_ok"] = float(trajectory.info.get("sb_format_ok", 0.0))
+            metrics["outcome/answered"] = float(self._answered(trajectory))
             metrics["outcome/tool_errors"] = float(trajectory.info.get("sb_tool_errors", 0))
             metrics["outcome/tool_turns"] = float(trajectory.num_turns)
             metrics["outcome/assistant_tokens_approx"] = float(self._assistant_chars(trajectory)) / CHARS_PER_TOKEN
