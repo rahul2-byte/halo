@@ -1,5 +1,5 @@
-"""Async rollout plumbing for environmental GRPO. Under prefetch each round trains ``prefetch_depth`` rounds late, so a
-checkpoint carries the submitted rounds a resume submits again."""
+"""Async rollout plumbing for environmental GRPO. Under prefetch the batch ``prefetch_depth`` steps ahead is rolled out
+while earlier steps train, so a checkpoint carries the submitted rounds a resume submits again."""
 
 import asyncio
 import contextlib
@@ -38,6 +38,7 @@ from halo.runtime.ranks import (
     is_global_main_process,
 )
 from halo.trainers.grpo.early_stop import GRPOEarlyStopCallback
+from halo.trainers.grpo.environmental.prefetch_schedule import BatchLookahead, PrefetchSchedule, prompt_ids
 from halo.trainers.grpo.rollout.adapter_sync import (
     AdapterSync,
     build_adapter_requirements,
@@ -101,6 +102,8 @@ class AsyncRolloutMixin:
     _adapter_sync: AdapterSync | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
+    # The prompts of the round the last acquire popped; ``None`` when the step collected its own.
+    _round_prompts: list[str] | None = None
 
     def _init_async_state(self):
         self._rollout_manager = None
@@ -126,6 +129,10 @@ class AsyncRolloutMixin:
         self._prefetch_pending: deque[tuple[list[str], list[dict | None]]] = deque()
         self._resumed_prefetch_rounds: list[tuple[list[str], list[dict | None]]] = []
         self._prefetch_input_skips = 0
+        # Which dataset batch each round carries; set at train-begin on a rank that prefetches.
+        self._prefetch_schedule: PrefetchSchedule | None = None
+        self._batch_lookahead: BatchLookahead | None = None
+        self._lookahead_warned = False
         # The step the sync path was last entered at, not the step the engines hold.
         self._last_sync_attempt_step = -1
         # The step whose weights the engines hold.
@@ -326,11 +333,40 @@ class AsyncRolloutMixin:
         self._last_sync_attempt_step = self.state.global_step
         self._sync_weights_to_engine_fenced(force=True)
         if self._prefetch_enabled and not self._is_tp_follower():
+            # The resumed rounds are the dataloader's first batches, which it draws again, so submission continues
+            # past them.
+            self._prefetch_schedule = PrefetchSchedule(
+                limit=self._remaining_train_batches(), next_submit=len(self._resumed_prefetch_rounds)
+            )
+            self._batch_lookahead = None
             self._start_prefetch_thread()
             # After the push, so the resumed rounds are drawn from the restored policy.
             for prompts, contexts in self._resumed_prefetch_rounds:
                 self._submit_for_prefetch(prompts, contexts)
         self._resumed_prefetch_rounds = []
+
+    def _remaining_train_batches(self) -> int | None:
+        """The generation batches the run still draws from its dataloader, ``None`` when the step count is open."""
+        if self.state.max_steps <= 0:
+            return None
+        rows = (self.state.max_steps - self.state.global_step) * self.args.gradient_accumulation_steps
+        return -(-rows // self._generation_repeat())
+
+    def _generation_repeat(self) -> int:
+        """How many consecutive loader items carry one generation batch."""
+        return self.args.steps_per_generation * self.num_iterations
+
+    def get_batch_samples(self, epoch_iterator, *args, **kwargs):
+        """Hands the loop's draw a view of its epoch iterator that the prefetch submission can read ahead of; each
+        epoch's iterator gets its own."""
+        schedule = self._prefetch_schedule
+        if schedule is not None:
+            if self._batch_lookahead is None or self._batch_lookahead.source is not epoch_iterator:
+                if self._batch_lookahead is not None:
+                    schedule.start_epoch()
+                self._batch_lookahead = BatchLookahead(epoch_iterator, self._generation_repeat())
+            epoch_iterator = self._batch_lookahead
+        return super().get_batch_samples(epoch_iterator, *args, **kwargs)
 
     def _sync_weights_to_engine_fenced(self, force: bool = False) -> bool:
         """COLLECTIVE. A push failure raises on every rank. The duration is broadcast first, so every rank credits the
@@ -472,17 +508,43 @@ class AsyncRolloutMixin:
             raise
 
     def _acquire_prefetched_round(self) -> list[RolloutResult] | None:
-        """The oldest round once ``prefetch_depth`` are in flight, else ``None``: a cold step collects its own prompts
-        and submits them too, deepening the pipeline. A round delivered as a failure is popped and the step collects
-        its own."""
-        depth = self.async_config.prefetch_depth
-        if self._prefetch_inflight < depth:
+        """The step's own batch's round, always the oldest in flight, waited for if still collecting; ``None`` with
+        nothing in flight (a cold start) or when that round was delivered as a failure, which is popped: the step
+        collects its own prompts."""
+        self._round_prompts = None
+        before = self._prefetch_inflight
+        if before == 0:
             self._prefetch_misses += 1
             return None
         results = self._try_get_prefetched_results()
-        if results is None and self._prefetch_inflight == depth:
+        if results is None and self._prefetch_inflight == before:
             results = self._wait_for_inflight_prefetch()
         return results
+
+    def _advance_prefetch_pipeline(self) -> None:
+        """After a train step has its round: submit the batches the dataloader holds next, up to ``prefetch_depth`` in
+        flight and no further than the run trains, so each batch is rolled out once, ahead of its step."""
+        schedule = self._prefetch_schedule
+        if schedule is None:
+            return
+        schedule.finish_step()
+        lookahead = self._batch_lookahead
+        if lookahead is None:
+            if not self._lookahead_warned:
+                self._lookahead_warned = True
+                logger.warning(
+                    "Prefetch has no view of the next batches (the loop did not draw through get_batch_samples), "
+                    "so every round is collected synchronously."
+                )
+            return
+        lookahead.forget_before(schedule.cursor)
+        for index in schedule.to_submit(self._prefetch_inflight, self.async_config.prefetch_depth):
+            batch = lookahead.peek(index)
+            if batch is None:
+                return
+            prompts, contexts = self._extract_prompts_and_contexts(batch[: self.eval_split_rows(len(batch))])
+            self._submit_for_prefetch(prompts, contexts)
+            schedule.mark_submitted(index)
 
     def _try_get_prefetched_results(self) -> list[RolloutResult] | None:
         """The next prefetched round if one is ready; a popped failure marker counts as a miss."""
@@ -491,10 +553,11 @@ class AsyncRolloutMixin:
         except queue.Empty:
             self._prefetch_misses += 1
             return None
-        self._prefetch_pending.popleft()
+        prompts, _contexts = self._prefetch_pending.popleft()
         if results is None:
             self._prefetch_misses += 1
             return None
+        self._round_prompts = prompts
         self._prefetch_hits += 1
         logger.debug(f"Prefetch hit: using {len(results)} prefetched rollouts")
         return results
@@ -512,10 +575,18 @@ class AsyncRolloutMixin:
                 f"({self._rollout_engine_name} unreachable or the worker thread died)."
             )
             return None
-        self._prefetch_pending.popleft()
+        prompts, _contexts = self._prefetch_pending.popleft()
         if results is not None:
+            self._round_prompts = prompts
             logger.info(f"Prefetch miss: waited for {len(results)} in-flight rollouts")
         return results
+
+    def _log_trained_prompt_ids(self, collected_prompts: list[str]) -> None:
+        """One line per train round naming the batch it trains (the popped round's, else the step's own), which the
+        stability watch reads: two consecutive steps on the same ids are a batch trained twice."""
+        if is_global_main_process():
+            prompts = collected_prompts if self._round_prompts is None else self._round_prompts
+            logger.info(f"TRAINED_PROMPT_IDS step={self.state.global_step + 1} ids={','.join(prompt_ids(prompts))}")
 
     @property
     def _prefetch_inflight(self) -> int:
@@ -551,8 +622,8 @@ class AsyncRolloutMixin:
         return metrics
 
     def _persist_trainer_sidecars(self, checkpoint_dir: str) -> None:
-        """Write this rank's pending rounds, oldest first, which a resume submits again first: they left the dataloader
-        untrained, and the resumed one starts past them. A TP/ETP follower holds none and writes an empty list, so
+        """Write this rank's pending rounds, oldest first, which a resume submits again first: they are the batches the
+        resumed dataloader starts with. A TP/ETP follower holds none and writes an empty list, so
         every rank has its file. The halting counters ride beside them, so a resumed run keeps the patience it had
         left."""
         super()._persist_trainer_sidecars(checkpoint_dir)
@@ -617,8 +688,7 @@ class AsyncRolloutMixin:
         if path is None:
             if is_global_main_process():
                 prefetched = (
-                    " and opens with cold rounds: if the saving run prefetched, the batches it had drawn but not "
-                    "trained are skipped and the next ones trained twice"
+                    " and opens with cold rounds: if the saving run prefetched, its first step collects its own batch"
                     if self._prefetch_enabled
                     else ""
                 )
@@ -648,7 +718,8 @@ class AsyncRolloutMixin:
         if len(rounds) > depth and is_global_main_process():
             logger.warning(
                 f"{path} holds {len(rounds)} pending prefetch rounds, more than prefetch_depth={depth}: the "
-                f"oldest {depth} are resubmitted, and the newest {len(rounds) - depth} are not trained."
+                f"oldest {depth} are resubmitted, and the newest {len(rounds) - depth} are submitted again as the "
+                f"dataloader reaches them."
             )
         self._resumed_prefetch_rounds = [] if self._is_tp_follower() else rounds[:depth]
 
@@ -708,6 +779,8 @@ class AsyncRolloutMixin:
         # later step consumes (a second train() would pop them against its own pending rounds).
         self._prefetch_pending.clear()
         self._reset_prefetch_queues()
+        self._prefetch_schedule = None
+        self._batch_lookahead = None
 
         total = self._prefetch_hits + self._prefetch_misses
         if total > 0:

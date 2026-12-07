@@ -6,6 +6,8 @@ Three entry points:
 - check_window(metrics, baseline): violations in the last 3 completed steps of a run (the launcher's watch calls the
   `watch` CLI every 3 completed steps and cancels both jobs on a violation).
 - parse_metric_dicts(text): the `{'loss': ..., 'entropy': ...}` metric dicts of a trainer log, each with its step.
+- repeated_batches(text, after, upto): steps whose `TRAINED_PROMPT_IDS` line repeats the previous step's (a batch
+  trained twice; the trainer logs the first 3 prompt ids of each round it trains, async_rollouts.py).
 
 Stdlib only (the laptop has no PyYAML and no torch). Every threshold is a named constant below.
 
@@ -50,6 +52,7 @@ LOWER_IS_CLAMP_KEYS = ("isr_geo_band_min", "isr_veto_min")   # Halo's lower impo
 # every relative rule reads the run's own baseline from its steps 1-3.
 C1_BASELINE = {"entropy": 0.1471, "objective": 0.8854, "gen_tokens": 1560.3}
 
+PROMPT_IDS_RE = re.compile(r"TRAINED_PROMPT_IDS step=(\d+) ids=(\S*)")
 METRIC_RE = re.compile(r"PHASE step=(\d+)|(\{'loss': [^}]*\})")
 CKPT_RE = re.compile(r"checkpoint-(\d+)/")
 PUSH_RE = re.compile(r"(?i)(pushed|pushing) .*(hub|checkpoint)|commit_url")
@@ -193,6 +196,24 @@ def parse_metric_dicts(text: str) -> list[tuple[int, dict]]:
     return out
 
 
+def parse_prompt_ids(text: str) -> dict[int, list[str]]:
+    """The ids the trainer logged per step, in log order; a step with several rounds holds all of them."""
+    out: dict[int, list[str]] = {}
+    for m in PROMPT_IDS_RE.finditer(text):
+        out.setdefault(int(m.group(1)), []).extend(i for i in m.group(2).split(",") if i)
+    return out
+
+
+def repeated_batches(text: str, after: int, upto: int) -> list[str]:
+    """One reason per step in (after, upto] whose logged prompt ids equal the previous step's. A log with no ids (an
+    older trainer) or a step without a line (no generation that step) is skipped, so this never stops a run it cannot
+    read."""
+    ids = parse_prompt_ids(text)
+    return [f"batch trained twice: steps {s - 1} and {s} carry the same prompt ids {ids[s]}"
+            for s in range(max(after, 0) + 1, upto + 1)
+            if ids.get(s) and s - 1 in ids and ids[s] == ids[s - 1]]
+
+
 def _vals(ds, key):
     return [_num(d.get(key)) for d in ds]
 
@@ -306,6 +327,8 @@ def watch(log: Path, state_path: Path, out_path: Path) -> tuple[int, list[str]]:
             checked = c
             continue
         reasons = check_window([by_step[s] for s in window], base)
+        reasons += repeated_batches(text, int(state.get("ids_checked_through", 0)), c)
+        state["ids_checked_through"] = c
         checked = c
         if reasons:
             saved, pushed = last_checkpoint(text)

@@ -8,7 +8,7 @@ import pytest
 from halo.trainers.grpo.objective.logratio import LOGRATIO_MEAN_KEY
 from tests.common.env_grpo_e2e import PREFETCH_POPPED_STEPS, record_prefetch, record_prefetch_acquisitions
 
-_ORDER_CHECK = "prefetch_opened_with_depth_cold_rounds_then_popped_every_step"
+_ORDER_CHECK = "prefetch_opened_with_one_cold_round_then_popped_every_step"
 
 
 def _graded(acquisitions: list, depth: int, hits: int) -> tuple[dict[str, bool], list[bool]]:
@@ -31,21 +31,22 @@ def _graded(acquisitions: list, depth: int, hits: int) -> tuple[dict[str, bool],
 
 
 @pytest.mark.parametrize("depth", [1, 2])
-def test_depth_cold_rounds_then_a_pop_every_step_passes_with_no_hit(depth):
-    rounds = [None] * depth + [["rollout"]] * PREFETCH_POPPED_STEPS
+def test_one_cold_round_then_a_pop_every_step_passes_with_no_hit(depth):
+    pops = depth + PREFETCH_POPPED_STEPS - 1
+    rounds = [None] + [["rollout"]] * pops
     checks, acquired = _graded(rounds, depth, hits=0)
-    assert acquired == [False] * depth + [True] * PREFETCH_POPPED_STEPS
+    assert acquired == [False] + [True] * pops
     assert all(checks.values()), checks
 
 
 @pytest.mark.parametrize(
     "rounds",
     [
-        [None, None, None, ["rollout"]],
-        [None, ["rollout"], ["rollout"], ["rollout"]],
-        [None, None, ["rollout"], None],
+        [None, None, ["rollout"], ["rollout"]],
+        [["rollout"], ["rollout"], ["rollout"], ["rollout"]],
+        [None, ["rollout"], ["rollout"], None],
     ],
-    ids=["one-cold-round-too-many", "one-cold-round-too-few", "a-later-step-collected-its-own"],
+    ids=["a-second-cold-round", "no-cold-round", "a-later-step-collected-its-own"],
 )
 def test_a_step_that_did_not_take_its_round_fails_however_many_hits(rounds):
     checks, _acquired = _graded(rounds, depth=2, hits=3)

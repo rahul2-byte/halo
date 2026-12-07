@@ -78,7 +78,7 @@ TRUST_REMOTE_CODE = env_flag("HALO_TEST_ENV_GRPO_TRUST_REMOTE_CODE", True)
 LORA_TARGETS = [name for name in env_str("HALO_TEST_ENV_GRPO_LORA_TARGETS", "").split(",") if name] or None
 # Large, since the sync has to move the served weights measurably within MAX_STEPS.
 LEARNING_RATE = 1e-4
-# Steps a prefetch row runs past its prefetch_depth cold rounds.
+# Steps a prefetch row runs past its prefetch_depth, all but the first of which pop a round.
 PREFETCH_POPPED_STEPS = 2
 # The phase times a --phase-times row finds at every logged step, and those only some steps run: the push (not the first
 # step), the log (read at the next log).
@@ -456,15 +456,15 @@ def record_follower_skips_rollouts(trainer, checks: dict[str, bool], pool_starts
 
 
 def record_prefetch(trainer, checks: dict[str, bool], metrics: dict[str, float], acquired: list[bool], depth: int):
-    """The first ``depth`` steps collected their own prompts, later ones popped earlier rounds, and the IS log-ratio is
+    """The first step collected its own prompts, later ones popped rounds submitted ahead of them, and the IS log-ratio is
     finite on every step. A liveness check: at this ``LEARNING_RATE`` no fixed limit separates a stale round from a
     wrong one."""
     history = trainer.state.log_history
     hits = max((entry.get("async/prefetch_hits", 0) for entry in history), default=0)
     logratios = [float(entry[LOGRATIO_MEAN_KEY]) for entry in history if LOGRATIO_MEAN_KEY in entry]
     checks["prefetch_ran_at_depth"] = trainer._prefetch_enabled and trainer.async_config.prefetch_depth == depth
-    checks["prefetch_opened_with_depth_cold_rounds_then_popped_every_step"] = (
-        acquired == [False] * depth + [True] * PREFETCH_POPPED_STEPS
+    checks["prefetch_opened_with_one_cold_round_then_popped_every_step"] = (
+        acquired == [False] + [True] * (depth + PREFETCH_POPPED_STEPS - 1)
     )
     checks["prefetch_skipped_no_submission"] = not any("async/prefetch_input_skips" in entry for entry in history)
     checks["logratio_scored_every_step"] = len(logratios) == len(acquired) and all(map(math.isfinite, logratios))

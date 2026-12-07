@@ -280,10 +280,12 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
                     self._rollout_manager.collect_rollouts(expanded_prompts, expanded_contexts)
                 )
 
-        # Popped prefetch_depth steps later, that many steps stale (the IS ratio corrects it); a cold round
-        # rolls out twice.
+        if mode == "train":
+            self._log_trained_prompt_ids(expanded_prompts)
+        # The next batches roll out now and train prefetch_depth steps later, that many steps stale (the IS ratio
+        # corrects it); this step's own batch is never submitted again.
         if prefetches:
-            self._submit_for_prefetch(expanded_prompts, expanded_contexts)
+            self._advance_prefetch_pipeline()
 
         # Every TP/ETP group rank tokenizes the leader's rollouts (a follower passes ``None``), or the in-forward
         # collectives deadlock.

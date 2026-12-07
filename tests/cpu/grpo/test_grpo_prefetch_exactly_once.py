@@ -24,6 +24,7 @@ from halo.configs.grpo import EarlyStopConfig
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.grpo.early_stop import GRPOEarlyStopCallback
+from halo.trainers.grpo.environmental.prefetch_schedule import BatchLookahead, PrefetchSchedule
 from halo.trainers.grpo.environmental.async_rollouts import AsyncRolloutMixin
 from halo.trainers.grpo.environmental.rollout_metrics import RolloutMetricsMixin
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence, StepBatchMixin
@@ -68,11 +69,13 @@ class _Host(AsyncRolloutMixin, StepBatchMixin, RolloutMetricsMixin, Checkpointin
         self.accelerator = types.SimpleNamespace(device=torch.device("cpu"), is_main_process=False)
         self.parallelism_config = types.SimpleNamespace(data_parallel_size=1, get_data_parallel_rank=lambda: 0)
         # profiling_context reads these on the acquire path; report_to=[] makes it a no-op.
-        self.state = types.SimpleNamespace(global_step=0)
-        self.args = types.SimpleNamespace(report_to=[])
+        self.state = types.SimpleNamespace(global_step=0, max_steps=0)
+        self.args = types.SimpleNamespace(report_to=[], steps_per_generation=1, gradient_accumulation_steps=1)
+        self.num_iterations = 1
         self._group_random_effort = False
         self._batch_errors = BatchBuildFence()
         self._batch_errors.reject = self._counted_reject
+        self._prefetch_schedule = PrefetchSchedule()
         self.num_generations = 1
         # Every sync collection, the duplication fingerprint.
         self.sync_calls: list[list[str]] = []
@@ -108,8 +111,17 @@ class _Host(AsyncRolloutMixin, StepBatchMixin, RolloutMetricsMixin, Checkpointin
     def _log_rollout_metrics(self, results, mode, reasoning_tokens):
         pass
 
+    def feed(self, batches: list[str]) -> None:
+        """The dataloader's remaining batches, one prompt each, which the prefetch reads ahead of their steps."""
+        self._batch_lookahead = BatchLookahead(iter([[{"prompt": p}] for p in batches]))
+
     def round(self, prompts: list[str]):
-        return self._collect_and_score_rollouts([{"prompt": p} for p in prompts])
+        """One step over the next fed batch (or ``prompts`` as given when nothing is fed)."""
+        if self._batch_lookahead is None:
+            return self._collect_and_score_rollouts([{"prompt": p} for p in prompts])
+        inputs = next(self._batch_lookahead)
+        assert [row["prompt"] for row in inputs] == prompts, "the step was handed another batch than the feed's next"
+        return self._collect_and_score_rollouts(inputs)
 
     def worker_step(self):
         """A synchronous stand-in for the prefetch worker."""
@@ -132,20 +144,22 @@ def _pending(*prompts: str) -> deque:
 
 def test_miss_with_inflight_waits_instead_of_duplicating():
     host = _Host()
+    host.feed(["p0", "p1", "p2", "p3"])
 
-    # The cold round is the one documented case that both sync-collects and primes on the same prompts.
+    # Only the cold step collects its own batch; it rolls the next one out instead of its own again.
     host.round(["p0"])
     assert host.sync_calls == [["p0"]]
     assert host.trained == [["sync:p0"]]
     assert host._prefetch_inflight == 1
+    assert host._prefetch_pending[0][0] == ["p1"]
 
     host.worker_step()
     host.round(["p1"])
-    assert host.trained[-1] == ["prefetch:p0"]
+    assert host.trained[-1] == ["prefetch:p1"]
     assert host.sync_calls == [["p0"]]
     assert host._prefetch_inflight == 1
 
-    # p1 is still in flight, so this round must block for it; sync-collecting p2 here would train p1's batch again on
+    # p2 is still in flight, so this round must block for it; sync-collecting p2 here would train it again on
     # the next hit.
     delivery = threading.Timer(0.2, host.worker_step)
     delivery.start()
@@ -153,14 +167,12 @@ def test_miss_with_inflight_waits_instead_of_duplicating():
         host.round(["p2"])
     finally:
         delivery.join()
-    assert host.trained[-1] == ["prefetch:p1"]
+    assert host.trained[-1] == ["prefetch:p2"]
     assert host.sync_calls == [["p0"]], "a miss with rollouts in flight must not collect a duplicate"
-    assert host._prefetch_inflight == 1  # p2 submitted, pipeline lag still exactly one round
+    assert host._prefetch_inflight == 1  # p3 submitted, the pipeline stays one round ahead
 
-    # Nothing past the cold-start priming may be trained twice.
     flat = [p for batch in host.trained for p in batch]
-    assert flat.count("prefetch:p1") == 1
-    assert "sync:p2" not in flat
+    assert flat == ["sync:p0", "prefetch:p1", "prefetch:p2"]
 
 
 def test_failure_marker_decrements_inflight_and_falls_back():
@@ -242,6 +254,8 @@ class _LifecycleHost:
     _reject_eval_round_over_cap = _T._reject_eval_round_over_cap
     _rollout_node_count = _T._rollout_node_count
     _start_rollout_generation = _T._start_rollout_generation
+    _remaining_train_batches = _T._remaining_train_batches
+    _generation_repeat = _T._generation_repeat
 
     def __init__(self, weight: torch.Tensor):
         self.weight = weight
@@ -256,7 +270,7 @@ class _LifecycleHost:
             get_server_urls=lambda: ["http://10.0.0.1:8000"],
             get_rollout_config=lambda stop_token_ids=None, reasoning_end_token_id=None: {},
         )
-        self.state = types.SimpleNamespace(global_step=7)
+        self.state = types.SimpleNamespace(global_step=7, max_steps=0)
         self._environment_spec = "env"
         self._env_config_dict = {}
         self._rollout_manager = None
@@ -357,7 +371,10 @@ def _trained_batches(host: _Host) -> list[str]:
     return [batch[0].split(":", 1)[1] for batch in host.trained]
 
 
-def _run(host: _Host, batches: list[str]) -> None:
+def _run(host: _Host, batches: list[str], upcoming: list[str] | None = None) -> None:
+    """Step over ``batches``; ``upcoming`` are the dataloader's batches after them, which the pipeline reads ahead."""
+    if host._batch_lookahead is None:
+        host.feed(batches + (upcoming or []))
     for prompt in batches:
         if not host._prefetch_input_queue.empty():
             host.worker_step()
@@ -369,7 +386,8 @@ def _tp_pair(depth: int = 1) -> tuple[_Host, _Host]:
     return _Host(depth, wire=wire), _Host(depth, wire=wire, follower=True)
 
 
-def _run_pair(leader: _Host, follower: _Host, batches: list[str]) -> None:
+def _run_pair(leader: _Host, follower: _Host, batches: list[str], upcoming: list[str] | None = None) -> None:
+    leader.feed(batches + (upcoming or []))
     for prompt in batches:
         if not leader._prefetch_input_queue.empty():
             leader.worker_step()
@@ -403,7 +421,7 @@ def test_a_resume_under_tp_replays_the_leaders_pending_rounds_and_the_follower_n
 
     saved_at = depth + 1
     before, before_follower = _tp_pair(depth)
-    _run_pair(before, before_follower, batches[:saved_at])
+    _run_pair(before, before_follower, batches[:saved_at], upcoming=batches[saved_at:])
     for rank, host in enumerate((before, before_follower)):
         monkeypatch.setattr(async_mod, "get_global_rank", lambda rank=rank: rank)
         monkeypatch.setattr(async_mod, "get_global_world_size", lambda: 2)
@@ -418,7 +436,7 @@ def test_a_resume_under_tp_replays_the_leaders_pending_rounds_and_the_follower_n
         monkeypatch.setattr(async_mod, "get_global_rank", lambda rank=rank: rank)
         host._restore_trainer_sidecars(str(tmp_path))
     assert [prompts for prompts, _ in resumed._resumed_prefetch_rounds] == [
-        [f"b{k}"] for k in range(saved_at - depth, saved_at)
+        [f"b{k}"] for k in range(saved_at, saved_at + depth)
     ]
     assert resumed_follower._resumed_prefetch_rounds == []
 
@@ -435,7 +453,7 @@ def test_a_resume_under_tp_replays_the_leaders_pending_rounds_and_the_follower_n
 
 def test_a_follower_restores_no_rounds_from_a_checkpoint_that_gave_it_some(tmp_path):
     donor = _Host(2)
-    _run(donor, ["b0", "b1", "b2"])
+    _run(donor, ["b0", "b1", "b2"], upcoming=["b3", "b4"])
     donor._persist_trainer_sidecars(str(tmp_path))
     follower = _Host(2, follower=True)
     follower._restore_trainer_sidecars(str(tmp_path))
@@ -529,13 +547,10 @@ def test_a_shared_ray_cluster_splits_its_actor_budget_among_the_leaders(monkeypa
     assert built["num_workers"] == actors
 
 
-def _expected_order(depth: int, steps: int) -> list[str]:
-    return [f"b{k}" if k < depth else f"b{k - depth}" for k in range(steps)]
-
-
 @pytest.mark.parametrize("depth", [1, 2])
-def test_each_round_trains_the_batch_submitted_depth_rounds_earlier(depth):
+def test_each_batch_trains_once_in_order_from_a_round_rolled_out_depth_steps_ahead(depth):
     host = _Host(depth)
+    host.feed([f"b{i}" for i in range(8)])
     inflight = []
     for prompt in [f"b{i}" for i in range(8)]:
         if not host._prefetch_input_queue.empty():
@@ -543,105 +558,106 @@ def test_each_round_trains_the_batch_submitted_depth_rounds_earlier(depth):
         host.round([prompt])
         inflight.append(host._prefetch_inflight)
 
-    assert _trained_batches(host) == _expected_order(depth, 8)
-    assert host.sync_calls == [[f"b{k}"] for k in range(depth)], "only the opening rounds collect synchronously"
-    assert inflight == [min(k + 1, depth) for k in range(8)], "the pipeline must fill to its depth and stay there"
-    assert (host._prefetch_hits, host._prefetch_misses) == (8 - depth, depth)
+    assert _trained_batches(host) == [f"b{k}" for k in range(8)]
+    assert host.sync_calls == [["b0"]], "only the opening round collects synchronously"
+    assert inflight == [min(depth, 7 - k) for k in range(8)], "the pipeline holds depth rounds until the data ends"
+    assert (host._prefetch_hits, host._prefetch_misses) == (7, 1)
+    assert not host._prefetch_pending and host._prefetch_input_queue.empty(), "the last step left a round unconsumed"
 
 
 @pytest.mark.parametrize("depth", [1, 2])
 def test_a_resumed_run_trains_the_batches_an_uninterrupted_one_does(tmp_path, depth):
-    """At a save on a generation boundary the last ``depth`` submitted batches have left the dataloader untrained. A
-    resume that does not carry them all, oldest first, skips batches and trains others twice."""
+    """At a save on a generation boundary the next ``depth`` batches are in flight, and the resumed dataloader starts
+    at the first of them. A resume that does not carry them all, oldest first, skips batches or trains others twice."""
     batches = [f"b{i}" for i in range(depth + 4)]
     uninterrupted = _Host(depth)
     _run(uninterrupted, batches)
 
     saved_at = depth + 1
     before = _Host(depth)
-    _run(before, batches[:saved_at])
+    _run(before, batches[:saved_at], upcoming=batches[saved_at:])
     before._persist_trainer_sidecars(str(tmp_path))
     resumed = _Host(depth)
     resumed._restore_trainer_sidecars(str(tmp_path))
     assert [prompts for prompts, _ in resumed._resumed_prefetch_rounds] == [
-        [f"b{k}"] for k in range(saved_at - depth, saved_at)
+        [f"b{k}"] for k in range(saved_at, saved_at + depth)
     ], "the resume must carry every pending round, oldest first"
     resumed._start_rollout_generation()
     _run(resumed, batches[saved_at:])
 
-    assert _trained_batches(uninterrupted) == _expected_order(depth, len(batches))
+    assert _trained_batches(uninterrupted) == batches
     assert _trained_batches(before) + _trained_batches(resumed) == _trained_batches(uninterrupted)
     assert resumed.sync_calls == [], "the resumed run must not open with a cold round"
 
 
 def test_a_resume_under_a_smaller_depth_resubmits_the_oldest_rounds_and_says_so(tmp_path, monkeypatch, caplog):
-    """Each step trains one round and draws one, so a pipeline handed more rounds than its depth would hold
-    them all for the rest of the run, past the queues sized for it."""
+    """Each step trains one round and submits one, so a pipeline handed more rounds than its depth would hold
+    them all for the rest of the run, past the queues sized for it; the dataloader reaches the dropped one again."""
     before = _Host(3)
-    _run(before, ["b0", "b1", "b2", "b3"])
+    _run(before, ["b0", "b1", "b2", "b3"], upcoming=["b4", "b5", "b6", "b7"])
     before._persist_trainer_sidecars(str(tmp_path))
     monkeypatch.setattr(async_mod, "is_global_main_process", lambda: True)
     resumed = _Host(2)
     with caplog.at_level(logging.WARNING, logger=async_mod.logger.name):
         resumed._restore_trainer_sidecars(str(tmp_path))
-    assert [prompts for prompts, _ in resumed._resumed_prefetch_rounds] == [["b1"], ["b2"]]
-    assert "the newest 1 are not trained" in caplog.text
+    assert [prompts for prompts, _ in resumed._resumed_prefetch_rounds] == [["b4"], ["b5"]]
+    assert "the newest 1 are submitted again" in caplog.text
 
 
-def test_a_resume_under_a_larger_depth_opens_with_cold_rounds_until_full(tmp_path):
-    """Resumed at depth 2, a depth-1 checkpoint is one round short, so the first step collects its own batch and
-    submits it too: that batch trains twice and none is skipped."""
+def test_a_resume_under_a_larger_depth_fills_the_pipeline_without_training_a_batch_twice(tmp_path):
+    """Resumed at depth 2, a depth-1 checkpoint is one round short: the first step trains the carried round and
+    submits the two batches after it."""
     before = _Host(1)
-    _run(before, ["b0", "b1", "b2"])
+    _run(before, ["b0", "b1", "b2"], upcoming=["b3", "b4", "b5", "b6"])
     before._persist_trainer_sidecars(str(tmp_path))
     resumed = _Host(2)
     resumed._restore_trainer_sidecars(str(tmp_path))
-    assert [prompts for prompts, _ in resumed._resumed_prefetch_rounds] == [["b2"]]
+    assert [prompts for prompts, _ in resumed._resumed_prefetch_rounds] == [["b3"]]
     resumed._start_rollout_generation()
     _run(resumed, ["b3", "b4", "b5", "b6"])
 
-    assert _trained_batches(before) == ["b0", "b0", "b1"]
-    assert _trained_batches(resumed) == ["b3", "b2", "b3", "b4"]
-    assert resumed.sync_calls == [["b3"]], "only the one step the deeper pipeline lacks collects synchronously"
+    assert _trained_batches(before) == ["b0", "b1", "b2"]
+    assert _trained_batches(resumed) == ["b3", "b4", "b5", "b6"]
+    assert resumed.sync_calls == [], "the carried round primes the pipeline, so no step collects its own batch"
 
 
 def test_a_failed_oldest_round_leaves_the_step_its_own_prompts_and_the_pipeline_at_depth():
     """Waiting on the next round instead would train it a step early and leave the pipeline a round short,
     which the following step refills with a whole synchronous round: two blocking waits for one failure."""
     host = _Host(2)
-    host.round(["b0"])
-    host.round(["b1"])
+    host.feed(["b0", "b1", "b2", "b3", "b4"])
+    host.round(["b0"])  # cold: b1 and b2 are submitted
     host._prefetch_input_queue.get_nowait()
-    host._prefetch_queue.put_nowait((1, None))  # b0's collection raised
-    host.worker_step()  # b1 is delivered
-    host.round(["b2"])
-    assert host.trained[-1] == ["sync:b2"] and host._prefetch_inflight == 2
+    host._prefetch_queue.put_nowait((1, None))  # b1's collection raised
     host.worker_step()  # b2 is delivered
-    host.round(["b3"])
-    assert _trained_batches(host) == ["b0", "b1", "b2", "b1"]
-    assert host.sync_calls == [["b0"], ["b1"], ["b2"]]
+    host.round(["b1"])
+    assert host.trained[-1] == ["sync:b1"] and host._prefetch_inflight == 2
+    host.worker_step()  # b3 is delivered
+    host.round(["b2"])
+    assert _trained_batches(host) == ["b0", "b1", "b2"]
+    assert host.sync_calls == [["b0"], ["b1"]]
 
 
 @pytest.mark.usefixtures("real_worker_waits")
 def test_a_failure_delivered_while_the_step_waits_leaves_the_younger_round_queued():
     """The failure marker lands during the step's wait, which returns it and not the younger round right behind it."""
     host = _Host(2)
+    host.feed(["b0", "b1", "b2", "b3"])
     host.round(["b0"])
-    host.round(["b1"])
     host._prefetch_input_queue.get_nowait()
     host._prefetch_input_queue.get_nowait()
 
     def deliver():
-        host._prefetch_queue.put_nowait((1, None))  # b0's collection raised
-        host._prefetch_queue.put_nowait((1, [_Rollout("prefetch:b1")]))
+        host._prefetch_queue.put_nowait((1, None))  # b1's collection raised
+        host._prefetch_queue.put_nowait((1, [_Rollout("prefetch:b2")]))
 
     timer = threading.Timer(0.2, deliver)
     timer.start()
     try:
-        host.round(["b2"])
+        host.round(["b1"])
     finally:
         timer.join()
-    assert host.trained[-1] == ["sync:b2"] and host._prefetch_inflight == 2
+    assert host.trained[-1] == ["sync:b1"] and host._prefetch_inflight == 2
 
 
 class _ConcurrentManager:
@@ -754,9 +770,10 @@ def test_a_failed_round_still_yields_one_output_in_its_place(caplog, failure, lo
 @pytest.mark.usefixtures("real_worker_waits")
 @pytest.mark.parametrize("depth", [1, 2])
 def test_a_run_through_the_real_worker_trains_in_submission_order_at_most_depth_rounds_in_flight(depth):
-    """Each round is released just before the step that trains it, once every younger pending round is collecting."""
+    """Each round is released just before the step that trains it, once every pending round is collecting."""
     batches = [f"b{i}" for i in range(6)]
     host = _Host(depth)
+    host.feed(batches)
     manager = _ConcurrentManager(batches)
     host._loop = asyncio.new_event_loop()
 
@@ -770,11 +787,11 @@ def test_a_run_through_the_real_worker_trains_in_submission_order_at_most_depth_
     AsyncRolloutMixin._start_prefetch_thread(host)
     try:
         for k, prompt in enumerate(batches):
-            if k >= depth:
-                _wait_until(lambda k=k: {f"b{j}" for j in range(k - depth, k)} <= manager.collecting)
-                manager.release[f"b{k - depth}"].set()
+            if k >= 1:
+                _wait_until(lambda k=k: {f"b{j}" for j in range(k, min(k + depth, len(batches)))} <= manager.collecting)
+                manager.release[f"b{k}"].set()
             host.round([prompt])
-        assert _trained_batches(host) == _expected_order(depth, len(batches))
+        assert _trained_batches(host) == batches
         assert manager.most_at_once == depth
     finally:
         for gate in manager.release.values():
@@ -805,8 +822,9 @@ def test_stopping_the_worker_drops_the_rounds_no_later_step_consumes():
     """An output delivered before the stop, popped by a second ``train()``, would pair with that run's own pending
     rounds."""
     host = _Host()
+    host.feed(["b0", "b1"])
     host.round(["b0"])
-    host.worker_step()  # b0's rollouts are delivered, unconsumed
+    host.worker_step()  # b1's rollouts are delivered, unconsumed
     host._prefetch_stop_event = threading.Event()
     host._prefetch_thread = threading.Thread(target=lambda: None)
     host._prefetch_thread.start()
@@ -820,7 +838,7 @@ def test_rounds_drawn_under_another_layout_are_not_resubmitted(tmp_path):
     """A stage change from 8 to 12 generations regroups a round's rows across prompts; replayed, its baseline would mix
     problems for a step."""
     before = _Host()
-    _run(before, ["b0", "b1", "b2"])
+    _run(before, ["b0", "b1", "b2"], upcoming=["b3", "b4"])
     before._persist_trainer_sidecars(str(tmp_path))
     resumed = _Host()
     resumed.num_generations = 2
@@ -920,7 +938,8 @@ def test_a_checkpoint_without_pending_rounds_resumes_cold(tmp_path):
     host._restore_trainer_sidecars(str(tmp_path))
     host._start_rollout_generation()
     _run(host, ["b3", "b4"])
-    assert _trained_batches(host) == ["b3", "b3"], "the cold round primes the lag with its own batch"
+    assert _trained_batches(host) == ["b3", "b4"], "the cold round trains its own batch once and primes the next"
+    assert host.sync_calls == [["b3"]]
 
 
 @pytest.mark.parametrize("prefetch", [True, False])
@@ -1052,6 +1071,7 @@ class _SteppingHost(_T):
             episode_timeout=0.01,
         )
         self._init_async_state()
+        self._prefetch_schedule = PrefetchSchedule()
         self.events: list[tuple] = []
         self._prefetch_queue = _PopLog(self._prefetch_queue.maxsize, self.events)
         self._prefetch_input_queue = _SubmitLog(self._prefetch_input_queue.maxsize, self.events)
@@ -1098,8 +1118,9 @@ class _SteppingHost(_T):
         self._prefetch_queue.put_nowait((len(prompts), [_Rollout(f"prefetch:{p}") for p in prompts]))
 
 
-def _stepped_host(monkeypatch, server_configs, enable_prefetch, depth=1) -> _SteppingHost:
-    """One optimizer step per batch: ``depth`` cold steps, then two that pop a prefetched round."""
+def _stepped_host(monkeypatch, server_configs, enable_prefetch, depth=1, upcoming=0) -> _SteppingHost:
+    """One optimizer step per batch: a cold step, then ``depth + 1`` that pop a prefetched round; ``upcoming`` batches
+    follow them in the dataloader."""
     monkeypatch.setattr(
         DistributedTrainerMixin,
         "training_step",
@@ -1107,11 +1128,13 @@ def _stepped_host(monkeypatch, server_configs, enable_prefetch, depth=1) -> _Ste
     )
     monkeypatch.setattr(async_mod, "_PREFETCH_SUBMIT_TIMEOUT_S", 0.01)
     host = _SteppingHost(server_configs, enable_prefetch, depth)
-    for step in range(depth + 2):
+    steps = depth + 2
+    host._batch_lookahead = BatchLookahead(iter([[{"prompt": f"b{k}"}] for k in range(steps + upcoming)]))
+    for step in range(steps):
         host.state.global_step = step
         if not host._prefetch_input_queue.empty():
             host.deliver()
-        host.training_step(None, [{"prompt": f"b{step}"}])
+        host.training_step(None, next(host._batch_lookahead))
     return host
 
 
@@ -1122,40 +1145,39 @@ def _step_events(monkeypatch, server_configs, enable_prefetch, depth=1) -> list[
 _PREFETCHED_STEPS = {
     1: [
         ("collect", "b0"),
-        ("submit", "b0"),
+        ("submit", "b1"),
         ("train", "sync:b0"),
         ("sync", 1),
-        ("pop", "prefetch:b0"),
-        ("submit", "b1"),
-        ("train", "prefetch:b0"),
-        ("sync", 2),
         ("pop", "prefetch:b1"),
         ("submit", "b2"),
         ("train", "prefetch:b1"),
+        ("sync", 2),
+        ("pop", "prefetch:b2"),
+        ("train", "prefetch:b2"),
     ],
     2: [
         ("collect", "b0"),
-        ("submit", "b0"),
+        ("submit", "b1"),
+        ("submit", "b2"),
         ("train", "sync:b0"),
         ("sync", 1),
-        ("collect", "b1"),
-        ("submit", "b1"),
-        ("train", "sync:b1"),
-        ("sync", 2),
-        ("pop", "prefetch:b0"),
-        ("submit", "b2"),
-        ("train", "prefetch:b0"),
-        ("sync", 3),
         ("pop", "prefetch:b1"),
         ("submit", "b3"),
         ("train", "prefetch:b1"),
+        ("sync", 2),
+        ("pop", "prefetch:b2"),
+        ("train", "prefetch:b2"),
+        ("sync", 3),
+        ("pop", "prefetch:b3"),
+        ("train", "prefetch:b3"),
     ],
 }
 
 
 @pytest.mark.parametrize(("servers", "depth"), [("url", 1), ("one-entry-list", 2)])
 def test_one_server_that_opts_in_steps_exactly_as_two_servers(monkeypatch, servers, depth):
-    """The lone engine's prefetched rounds span the push the way N engines' do, and train ``depth`` steps stale."""
+    """The lone engine's prefetched rounds span the push the way N engines' do, train ``depth`` steps stale, and the
+    last step submits nothing: no batch is rolled out that no step trains."""
     one_server = _step_events(monkeypatch, _SERVERS[servers], enable_prefetch=True, depth=depth)
     assert one_server == _step_events(monkeypatch, _SERVERS["two-servers"], enable_prefetch=None, depth=depth)
     assert one_server == _PREFETCHED_STEPS[depth]
@@ -1175,11 +1197,12 @@ def test_one_server_left_unset_trains_each_round_fresh(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("servers", "depth", "pending"), [("url", 1, [["b2"]]), ("one-entry-list", 2, [["b2"], ["b3"]])]
+    ("servers", "depth", "pending"), [("url", 1, [["b3"]]), ("one-entry-list", 2, [["b4"], ["b5"]])]
 )
 def test_one_server_that_opts_in_resumes_the_rounds_it_had_in_flight(monkeypatch, tmp_path, servers, depth, pending):
-    """Without them back, oldest first, the one-server run skips those batches and trains the next ones twice."""
-    before = _stepped_host(monkeypatch, _SERVERS[servers], enable_prefetch=True, depth=depth)
+    """The resumed dataloader starts at the first in-flight batch; without the rounds back, oldest first, the first
+    steps collect their own batches and the pipeline opens a round short."""
+    before = _stepped_host(monkeypatch, _SERVERS[servers], enable_prefetch=True, depth=depth, upcoming=depth)
     before._persist_trainer_sidecars(str(tmp_path))
     resumed = _SteppingHost(_SERVERS[servers], enable_prefetch=True, depth=depth)
     resumed._restore_trainer_sidecars(str(tmp_path))
@@ -1225,23 +1248,19 @@ def test_the_counters_are_saved_and_restored_whether_or_not_the_run_prefetches(t
     assert resumed._empty_rollout_steps == 1
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Known bug (c2, c2b): a cold round trains its batch synchronously and submits the same prompts, so the next "
-    "step trains them again and the dataset runs one batch behind. Needs the next batch drawn ahead of its step.",
-)
 def test_cold_start_trains_each_batch_once_in_order():
     """Five steps over five batches, fed as the loop feeds them: every batch trains once, in order, none is skipped."""
     batches = [[f"b{k}"] for k in range(1, 6)]
     host = _Host()
+    host.feed([batch[0] for batch in batches])
     for batch in batches:
         host.round(batch)
         if host._prefetch_input_queue.qsize():  # the worker takes this step's submission before the next step
             host.worker_step()
     trained = [rollout.split(":", 1)[1] for rnd in host.trained for rollout in rnd]
     assert trained == [b[0] for b in batches]
+    assert host.sync_calls == [["b1"]], "only the cold step collects its own batch"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

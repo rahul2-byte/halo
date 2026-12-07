@@ -22,6 +22,8 @@ HALO_OVERLAY=(
   halo/trainers/grpo/rollout/push_parity.py
   halo/trainers/grpo/environmental/rollout_metrics.py
   halo/trainers/grpo/environmental/async_rollouts.py
+  halo/trainers/grpo/environmental/prefetch_schedule.py
+  halo/trainers/grpo/environmental/trainer.py
   halo/trainers/grpo/online.py
   halo/environments/rollouts/episode_loop.py
   halo/environments/episodes/messages.py

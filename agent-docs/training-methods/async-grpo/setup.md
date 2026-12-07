@@ -144,11 +144,13 @@ rollout_server_configs:
 - Every push pauses all servers together, so one server overlaps a round with the update the way several do: the
   rounds in flight wait out the push, then resume under the new weights with the tokens they hold (vLLM freezes them,
   SGLang requeues them).
-- Prefetch runs **`prefetch_depth` rounds deep** (default `1`): a step pops the oldest submitted round, then submits
-  its own prompts. The worker collects every pending round at once and delivers them in submission order, so a round
-  trains `prefetch_depth` rounds after it was drawn.
-- Until the pipeline is full a step is a cold round: it collects its own prompts synchronously and submits them too.
-  A run opens with `prefetch_depth` cold rounds, each trained twice.
+- Prefetch runs **`prefetch_depth` rounds deep** (default `1`): a step trains the oldest submitted round, which is its own batch, then
+  submits the batches the dataloader holds next, read ahead of their steps (`BatchLookahead`, no further than the run trains). The worker collects every pending round at once and delivers them in submission order, so a round
+  trains `prefetch_depth` steps after it was submitted, and every batch trains once, in order.
+- With nothing in flight a step is a cold round: it collects its own prompts synchronously, and the pipeline then fills
+  with the next batches. A run opens with one cold round (so does each epoch), and no batch is submitted twice.
+- Each train round logs `TRAINED_PROMPT_IDS step=N ids=...` (first 3 prompt ids); the stability watch stops a run whose
+  step N repeats step N-1's ids.
 - Raise `prefetch_depth` when every step misses while the servers drain at each round's tail; the next round's
   episodes fill them. Each round in flight holds its own `max_concurrent_rollouts`, so the servers carry up to
   `prefetch_depth` rounds' KV, every sync lands on all of them, and an eval round shares the servers with them.
@@ -169,9 +171,9 @@ The same file carries the run's halting counters, so a resume at another world s
   steps) resumes onto the batches an uninterrupted run trains. A save inside a round that feeds several optimizer
   steps trains that round twice.
 - A resume under a smaller `prefetch_depth` resubmits the oldest rounds that depth holds and warns; the newer ones
-  are not trained. Under a larger one it opens with cold rounds until the pipeline is full.
-- No file for this world size, or one drawn under another group size, round size or DP slice, resumes with cold
-  rounds: those batches are skipped and the next ones train twice.
+  are submitted again as the dataloader reaches them. Under a larger one the first step trains the carried round and fills the pipeline.
+- No file for this world size, or one drawn under another group size, round size or DP slice, resumes with a cold
+  round: the resumed dataloader still starts at the first untrained batch, so none is skipped or trained twice.
 - Under TP or ETP only each group's leader prefetches: a follower's file holds no rounds, and a resume gives it none to
   resubmit, whatever the checkpoint's file held.
 - A file present on some ranks only (a non-shared filesystem under another rank-to-node placement, or a torn copy)

@@ -351,3 +351,58 @@ def test_blind_check_before_any_step_is_not_counted(tmp_path):
                         str(tmp_path / "s.json"), "--out", str(tmp_path / "o.json"), "--why", "log fetch failed"],
                        capture_output=True, text=True)
     assert r.returncode == 0 and not (tmp_path / "s.json").exists()
+
+
+# ---- a batch trained twice (the c2/c2b cold-start bug): the trainer logs each round's first 3 prompt ids ----
+def _ids_log(*steps):
+    return "".join(f"TRAINED_PROMPT_IDS step={s} ids={ids}\n" for s, ids in steps)
+
+
+def test_repeated_batches_flags_a_step_on_the_previous_steps_ids():
+    text = _ids_log((1, "a1,b2,c3"), (2, "a1,b2,c3"), (3, "d4,e5,f6"))
+    reasons = sr.repeated_batches(text, 0, 3)
+    assert len(reasons) == 1 and "steps 1 and 2" in reasons[0]
+
+
+def test_repeated_batches_is_quiet_on_distinct_batches_and_on_logs_without_ids():
+    assert sr.repeated_batches(_ids_log((1, "a1"), (2, "b2"), (3, "c3")), 0, 3) == []
+    assert sr.repeated_batches("PHASE step=1\n{'loss': 1}\n", 0, 3) == []
+    # a step with no line (no generation that step) is skipped, not read as a repeat
+    assert sr.repeated_batches(_ids_log((1, "a1"), (3, "a1")), 0, 3) == []
+
+
+def test_repeated_batches_reads_only_the_unchecked_steps():
+    text = _ids_log((1, "a1"), (2, "a1"), (3, "b2"), (4, "b2"))
+    assert len(sr.repeated_batches(text, 0, 4)) == 2
+    assert [r for r in sr.repeated_batches(text, 3, 4)] == [sr.repeated_batches(text, 0, 4)[1]]
+
+
+def test_the_watch_stops_a_run_whose_step_2_retrains_step_1(tmp_path):
+    steps = "".join(f"PHASE step={s}\n{{'loss': '0.1', 'entropy': '0.2', 'reward/objective': '0.8', "
+                    f"'episode/generation_tokens': '1500'}}\n" for s in range(2, 6))
+    ids = _ids_log((1, "a1,b2,c3"), (2, "a1,b2,c3"), (3, "d4,e5,f6"))
+    log, state, out = tmp_path / "t.log", tmp_path / "s.json", tmp_path / "o.json"
+    log.write_text(ids + steps)
+    rc, lines = sr.watch(log, state, out)
+    assert rc == 3, lines
+    assert "batch trained twice" in json.loads(out.read_text())["reasons"][-1]
+
+
+def test_the_watch_passes_a_run_of_distinct_batches(tmp_path):
+    steps = "".join(f"PHASE step={s}\n{{'loss': '0.1', 'entropy': '0.2', 'reward/objective': '0.8', "
+                    f"'episode/generation_tokens': '1500'}}\n" for s in range(2, 6))
+    ids = _ids_log((1, "a1"), (2, "b2"), (3, "c3"), (4, "d4"))
+    log = tmp_path / "t.log"
+    log.write_text(ids + steps)
+    rc, _ = sr.watch(log, tmp_path / "s.json", tmp_path / "o.json")
+    assert rc == 0
+
+
+def test_the_trainer_logs_the_ids_line_the_rule_parses():
+    """The rule's regex and the trainer's log line are one contract; this fails if either side is renamed."""
+    source = (ROOT / "halo/trainers/grpo/environmental/async_rollouts.py").read_text()
+    assert "TRAINED_PROMPT_IDS step={self.state.global_step + 1} ids={','.join(prompt_ids(prompts))}" in source
+    assert sr.PROMPT_IDS_RE.search("TRAINED_PROMPT_IDS step=7 ids=0a1b2c3d,4e5f6a7b").groups() == (
+        "7", "0a1b2c3d,4e5f6a7b")
+    trainer = (ROOT / "halo/trainers/grpo/environmental/trainer.py").read_text()
+    assert "self._log_trained_prompt_ids(expanded_prompts)" in trainer
