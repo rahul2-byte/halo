@@ -1,0 +1,74 @@
+{
+ "mix": {
+  "rows": 1916,
+  "r3_rows": 1050,
+  "recovered_rows": 291,
+  "replay_rows": 575,
+  "replay_share": 0.3001
+ },
+ "think_chars_per_assistant_turn": {
+  "new_mix": {
+   "n": 6779,
+   "median": 192,
+   "p90": 926,
+   "p99": 4125,
+   "max": 20449
+  },
+  "eval_rl_c1": {
+   "n": 1813,
+   "median": 127,
+   "p90": 1391,
+   "p99": 4569,
+   "max": 29248
+  }
+ },
+ "tool_error_share": {
+  "all": {
+   "tool_calls": 4863,
+   "tool_errors": 370,
+   "error_share": 0.0761
+  },
+  "r3_base": {
+   "tool_calls": 2534,
+   "tool_errors": 53,
+   "error_share": 0.0209
+  },
+  "recovered": {
+   "tool_calls": 1062,
+   "tool_errors": 303,
+   "error_share": 0.2853
+  },
+  "replay": {
+   "tool_calls": 1267,
+   "tool_errors": 14,
+   "error_share": 0.011
+  }
+ },
+ "templates": {
+  "cap_share": 0.06,
+  "cap_rows": 114,
+  "distinct": 82,
+  "top5": [
+   [
+    "bdg2.mean_daily_complete",
+    0.0344
+   ],
+   [
+    "real.longest_gap",
+    0.0324
+   ],
+   [
+    "fleet.region_with_highest_median_asset_timeweighted_mean",
+    0.0297
+   ],
+   [
+    "streaks.longest_consecutive_days_above",
+    0.0297
+   ],
+   [
+    "joins.outside_maintenance",
+    0.0292
+   ]
+  ]
+ }
+}
