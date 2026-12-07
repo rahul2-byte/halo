@@ -49,6 +49,8 @@ from sensorbench.grader import episode_stats, format_ok  # noqa: E402
 from sensorbench.sandbox import SandboxInfraError, make_sandbox  # noqa: E402
 
 BIGMODEL_ROOT = (WHITE / "runs" / "bigmodel").resolve()
+EVAL_HARD_ROOT = (WHITE / "runs" / "eval_hard_v1").resolve()
+OUT_ROOTS = (BIGMODEL_ROOT, EVAL_HARD_ROOT)
 SCHEMA = "bigmodel-compare/v1"
 
 # USD per 1M tokens (input, output, cached input) for the compared models, from Nebius Token Factory
@@ -62,10 +64,12 @@ PRICES = {
 
 
 def guard_out(out: Path) -> Path:
-    """Eval outputs of API models must never leave runs/bigmodel/ (never data/*/teacher_out or any sft file)."""
+    """Eval outputs of API models must stay under runs/bigmodel/ or runs/eval_hard_v1/ (never data/*/teacher_out or
+    any sft file)."""
     out = out.resolve()
-    if out == BIGMODEL_ROOT or BIGMODEL_ROOT not in out.parents:
-        raise SystemExit(f"refusing --out {out}: big-model comparison output must live under {BIGMODEL_ROOT}")
+    if not any(r in out.parents for r in OUT_ROOTS):
+        raise SystemExit(f"refusing --out {out}: big-model comparison output must live under one of "
+                         f"{[str(r) for r in OUT_ROOTS]}")
     for bad in ("teacher_out", "sft_traces", "teacher_attempts"):
         if bad in out.parts or bad in out.name:
             raise SystemExit(f"refusing --out {out}: {bad!r} is training data, never written here")
@@ -92,6 +96,44 @@ class BudgetExhausted(Exception):
     pass
 
 
+class RatePacer:
+    """Keeps request and token rates at `frac` of the provider limits over a sliding window (thread-safe).
+    Tokens are reserved before the call (estimate) and corrected with the real usage after it."""
+
+    def __init__(self, rpm: int, tpm: int, frac: float = 0.75, window_s: float = 60.0, clock=time.monotonic,
+                 sleep=time.sleep):
+        self.req_cap, self.tok_cap, self.window = int(rpm * frac), int(tpm * frac), window_s
+        self.clock, self.sleep = clock, sleep
+        self.events: list[list] = []          # [t, tokens]
+        self.lock = threading.Lock()
+
+    def _trim(self, now: float) -> None:
+        self.events = [e for e in self.events if now - e[0] < self.window]
+
+    def acquire(self, est_tokens: int) -> list:
+        est_tokens = min(est_tokens, self.tok_cap)
+        while True:
+            with self.lock:
+                now = self.clock()
+                self._trim(now)
+                used = sum(e[1] for e in self.events)
+                if len(self.events) < self.req_cap and used + est_tokens <= self.tok_cap:
+                    ev = [now, est_tokens]
+                    self.events.append(ev)
+                    return ev
+                wait = self.window - (now - self.events[0][0]) if self.events else 0.05
+            self.sleep(max(0.05, min(wait, 5.0)))
+
+    def settle(self, ev: list, real_tokens: int) -> None:
+        with self.lock:
+            ev[1] = real_tokens
+
+
+def est_tokens(messages, tools) -> int:
+    """Conservative prompt-token estimate: 1 token per 3 characters of the JSON request body."""
+    return len(json.dumps(messages, default=str)) // 3 + (len(json.dumps(tools)) // 3 if tools else 0)
+
+
 class Budget:
     """Thread-safe request counter + token usage + USD (hard stops on requests and on --max-usd)."""
 
@@ -101,9 +143,12 @@ class Budget:
         self.usd = 0.0
         self.lock = threading.Lock()
 
-    def take(self) -> None:
+    def take(self, est_prompt_tokens: int = 0, max_completion_tokens: int = 0) -> None:
+        """Count one request, refusing it if the cap is reached OR if its worst-case cost (estimated prompt at the
+        uncached input price + every allowed completion token) would push spend past --max-usd."""
+        worst = cost_usd(self.price, est_prompt_tokens, max_completion_tokens, 0)
         with self.lock:
-            if self.requests >= self.max or (self.max_usd is not None and self.usd >= self.max_usd):
+            if self.requests >= self.max or (self.max_usd is not None and self.usd + worst > self.max_usd):
                 raise BudgetExhausted()
             self.requests += 1
 
@@ -140,25 +185,64 @@ def msg_to_dict(msg) -> dict:
     return {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
 
 
+def thinking_body(provider: str, thinking: str, reasoning_effort: str | None) -> dict:
+    """extra_body that switches the provider's thinking mode explicitly ('default' sends nothing).
+    vLLM/SGLang hosts (nebius, baseten) read chat_template_kwargs.enable_thinking; OpenRouter reads reasoning.enabled."""
+    body: dict = {}
+    if thinking in ("on", "off"):
+        if provider == "openrouter":
+            body["reasoning"] = {"enabled": thinking == "on"}
+        else:
+            body["chat_template_kwargs"] = {"enable_thinking": thinking == "on"}
+    if reasoning_effort:
+        if provider == "openrouter":
+            body.setdefault("reasoning", {})["effort"] = reasoning_effort
+        else:
+            body["reasoning_effort"] = reasoning_effort
+    return body
+
+
+def reasoning_tokens_of(usage) -> int:
+    details = getattr(usage, "completion_tokens_details", None)
+    return int(getattr(details, "reasoning_tokens", 0) or 0)
+
+
 def make_policy(client, args, budget: Budget, seed: int, usage: dict):
     """One model call per policy invocation; retries 429/5xx/connection with backoff, hard-stops on budget."""
 
     def policy(messages, tools):
         last = None
         for attempt in range(args.retries + 1):
-            budget.take()  # every HTTP request (including retries) counts against the hard caps
+            est = est_tokens(messages, tools)
+            budget.take(est, args.max_tokens)  # every request (incl. retries) counts; worst-case projected cost checked
+            pacer = getattr(args, "pacer", None)
+            ev = pacer.acquire(est + args.max_tokens) if pacer is not None else None
             if args.pace > 0:
                 time.sleep(args.pace)
             try:
                 kw = {"tools": tools} if tools else {}
+                if not getattr(args, "omit_sampling", False):
+                    kw.update(temperature=args.temperature, top_p=args.top_p)
+                body = getattr(args, "thinking_body", None) or thinking_body(
+                    args.provider, getattr(args, "thinking", "default"), getattr(args, "reasoning_effort", None))
+                if body:
+                    kw["extra_body"] = body
                 resp = client.chat.completions.create(
                     model=args.model, messages=messages, seed=seed, timeout=args.request_timeout,
-                    temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_tokens, **kw)
+                    max_tokens=args.max_tokens, **kw)
                 usd = budget.add(resp.usage)
+                if ev is not None:
+                    pacer.settle(ev, int(getattr(resp.usage, "total_tokens", 0) or 0) or est)
                 usage["prompt"] += int(getattr(resp.usage, "prompt_tokens", 0) or 0)
                 usage["completion"] += int(getattr(resp.usage, "completion_tokens", 0) or 0)
                 usage["usd"] += usd
-                return msg_to_dict(resp.choices[0].message)
+                usage["reasoning"] = usage.get("reasoning", 0) + reasoning_tokens_of(resp.usage)
+                out = msg_to_dict(resp.choices[0].message)
+                msg = resp.choices[0].message
+                if getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None):
+                    usage["reasoning_seen"] = True
+                out["finish_reason"] = getattr(resp.choices[0], "finish_reason", None)
+                return out
             except BudgetExhausted:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -173,17 +257,18 @@ def make_policy(client, args, budget: Budget, seed: int, usage: dict):
     return policy
 
 
-def run_item(item: dict, idx: int, client, args, budget: Budget, sandbox, price) -> dict:
-    """One episode through run_episode with the t16libs setup; mirrors run_eval.run_one (seed 0, forced final)."""
-    usage = {"prompt": 0, "completion": 0, "usd": 0.0}
-    rec = {"id": item["id"], "seed": args.seed, "template": item.get("template"), "family": item.get("family"),
+def run_item(item: dict, idx: int, client, args, budget: Budget, sandbox, price, seed: int | None = None) -> dict:
+    """One episode through run_episode with the t16libs setup; mirrors run_eval.run_one (forced final)."""
+    seed = args.seed if seed is None else seed
+    usage = {"prompt": 0, "completion": 0, "usd": 0.0, "reasoning": 0, "reasoning_seen": False}
+    rec = {"id": item["id"], "seed": seed, "template": item.get("template"), "family": item.get("family"),
            "tier": item.get("tier"), "schema_id": item.get("schema_id"), "model": args.model,
            "objective": 0.0, "completed": False, "format_ok": False, "n_tool_calls": 0, "n_errors": 0,
            "prompt_tokens": 0, "completion_tokens": 0, "usd": 0.0, "wall_s": 0.0, "failure": None, "error": None}
     reminder = args.turn_reminder
     force_final = args.final_answer_on_limit
     system_prompt = prompts.PROMPT_VARIANTS[args.prompt_variant]
-    base_policy = make_policy(client, args, budget, args.seed * 100_003 + idx, usage)
+    base_policy = make_policy(client, args, budget, seed * 100_003 + idx, usage)
 
     def policy(messages, tools):  # the model sees exactly what the env shows: reminder lines in tool messages
         return base_policy(add_turn_reminders(messages, args.max_turns, force_final) if reminder else messages, tools)
@@ -217,6 +302,8 @@ def run_item(item: dict, idx: int, client, args, budget: Budget, sandbox, price)
             rec["failure"] = "auth"
     rec["wall_s"] = round(time.time() - t0, 2)
     rec["prompt_tokens"], rec["completion_tokens"], rec["usd"] = usage["prompt"], usage["completion"], round(usage["usd"], 6)
+    rec["reasoning_tokens"], rec["reasoning_seen"] = usage["reasoning"], usage["reasoning_seen"]
+    rec["thinking"] = getattr(args, "thinking", "default")
     rec["messages"] = messages
     return rec
 
@@ -260,6 +347,44 @@ def build_summary(records: list[dict], heldout: set[str], *, model: str, provide
     }
 
 
+def projected_cost(records: list[dict], n_episodes_full: int) -> dict:
+    """Measured USD per finished episode of `records` and the projected cost of `n_episodes_full` episodes."""
+    eps = [r for r in records if not r.get("failure")]
+    per = sum(r.get("usd", 0.0) for r in eps) / len(eps) if eps else float("inf")
+    return {"episodes": len(eps), "usd_spent": round(sum(r.get("usd", 0.0) for r in records), 6),
+            "usd_per_episode": round(per, 6), "n_episodes_full": n_episodes_full,
+            "projected_usd": round(per * n_episodes_full, 4)}
+
+
+def ledger_total(ledger: Path, exclude_out: str | None = None) -> float:
+    """Spend of every API run recorded in the ledger (latest line per out dir), minus `exclude_out`."""
+    last: dict[str, float] = {}
+    for r in read_jsonl(ledger):
+        last[r["out"]] = float(r["usd"])
+    return sum(v for k, v in last.items() if k != exclude_out)
+
+
+def check_global_cap(ledger: Path, out: str, run_cap: float, global_cap: float) -> float:
+    """Refuse the run if the other runs' spend + this run's own cap could exceed the global cap. Returns the
+    headroom left for this run."""
+    others = ledger_total(ledger, exclude_out=out)
+    if others + run_cap > global_cap + 1e-9:
+        raise SystemExit(f"GLOBAL CAP refused: other runs ${others:.2f} + this run's cap ${run_cap:.2f} > "
+                         f"global cap ${global_cap:.2f}")
+    return global_cap - others
+
+
+def smoke_gate(out: Path, run_cap: float) -> dict:
+    """A full run needs a smoke.json in its out dir whose projected cost fits the run cap."""
+    path = out / "smoke.json"
+    if not path.exists():
+        raise SystemExit(f"SMOKE GATE: no {path}; run with --smoke 20 first")
+    sm = json.loads(path.read_text())
+    if sm["projected_usd"] > run_cap:
+        raise SystemExit(f"SMOKE GATE: projected ${sm['projected_usd']:.2f} > run cap ${run_cap:.2f}")
+    return sm
+
+
 def read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
@@ -296,15 +421,53 @@ def main(argv=None) -> dict:
     ap.add_argument("--price-out", dest="price_out", type=float, default=None)
     ap.add_argument("--price-cached", dest="price_cached", type=float, default=None)
     ap.add_argument("--sandbox", default="auto")
+    ap.add_argument("--seeds", default=None, help="comma list of sampling seeds (default: --seed); resume key is (id, seed)")
+    ap.add_argument("--thinking", choices=("on", "off", "default"), default="default",
+                    help="thinking switch sent explicitly (default: send nothing); recorded in every record")
+    ap.add_argument("--reasoning-effort", dest="reasoning_effort", default=None)
+    ap.add_argument("--omit-sampling", dest="omit_sampling", action="store_true",
+                    help="do not send temperature/top_p (for APIs that reject them); recorded in conditions")
+    ap.add_argument("--thinking-body", dest="thinking_body", default=None,
+                    help="JSON extra_body sent verbatim instead of the built-in thinking switch (per-model config value)")
+    ap.add_argument("--ids-file", dest="ids_file", default=None, help="only these item ids (one per line), in file order")
+    ap.add_argument("--rpm-limit", dest="rpm_limit", type=int, default=0, help="provider requests/window (0 = no pacing)")
+    ap.add_argument("--tpm-limit", dest="tpm_limit", type=int, default=0, help="provider tokens/window")
+    ap.add_argument("--rate-frac", dest="rate_frac", type=float, default=0.75)
+    ap.add_argument("--rate-window-s", dest="rate_window_s", type=float, default=60.0)
+    ap.add_argument("--global-cap-usd", dest="global_cap_usd", type=float, default=None,
+                    help="cap over ALL runs in --ledger; the run is refused if others' spend + --max-usd exceeds it")
+    ap.add_argument("--ledger", default=None, help="jsonl ledger of API runs (latest line per out dir counts)")
+    ap.add_argument("--smoke", type=int, default=0, help="run only the first N items, then write smoke.json with the "
+                    "measured $/episode and projected full cost; exits 4 if the projection exceeds --max-usd")
+    ap.add_argument("--no-smoke-gate", dest="no_smoke_gate", action="store_true")
     args = ap.parse_args(argv)
+    seeds = [int(x) for x in args.seeds.split(",") if x.strip()] if args.seeds else [args.seed]
 
     out = guard_out(Path(args.out))
     out.mkdir(parents=True, exist_ok=True)
     args.data_root = str(Path(args.data_root).resolve())
-    items = read_jsonl(Path(args.items))[args.offset:]
+    items = read_jsonl(Path(args.items))
+    if args.ids_file:
+        by_id = {it["id"]: it for it in items}
+        items = [by_id[i] for i in (x.strip() for x in Path(args.ids_file).read_text().splitlines()) if i]
+    items = items[args.offset:]
     items = items[:args.n] if args.n else items
     if not items:
         sys.exit("no items selected")
+    n_full = len(items) * len(seeds)
+    if args.smoke:
+        items = items[:args.smoke]
+    elif not args.no_smoke_gate:
+        smoke_gate(out, args.max_usd)
+    if args.global_cap_usd is not None:
+        if not args.ledger:
+            sys.exit("--global-cap-usd needs --ledger")
+        headroom = check_global_cap(Path(args.ledger), str(out), args.max_usd, args.global_cap_usd)
+        print(f"[compare] global cap ok: ${headroom:.2f} headroom for this run (cap ${args.max_usd:.2f})", flush=True)
+    if args.thinking_body:
+        args.thinking_body = json.loads(args.thinking_body)
+    args.pacer = (RatePacer(args.rpm_limit, args.tpm_limit, args.rate_frac, args.rate_window_s)
+                  if args.rpm_limit and args.tpm_limit else None)
     price = price_tuple(args.provider, args.model, args)
 
     load_env(ROOT / ".env")
@@ -323,10 +486,11 @@ def main(argv=None) -> dict:
     print(f"[compare] spend guard ok: cap ${args.max_usd:.2f}, ${left:.2f} left before the 80% limit", flush=True)
 
     records_path = out / "records.jsonl"
-    done = {r["id"] for r in read_jsonl(records_path)}
-    todo = [(i, it) for i, it in enumerate(items) if it["id"] not in done]
+    done = {(r["id"], r.get("seed", args.seed)) for r in read_jsonl(records_path)}
+    todo = [(i, it, s) for s in seeds for i, it in enumerate(items) if (it["id"], s) not in done]
     print(f"[compare] model={args.model} provider={args.provider} items={len(items)} todo={len(todo)} "
-          f"concurrency={args.concurrency} max_turns={args.max_turns} prompt_variant={args.prompt_variant} seed={args.seed} "
+          f"concurrency={args.concurrency} max_turns={args.max_turns} prompt_variant={args.prompt_variant} seeds={seeds} "
+          f"thinking={args.thinking} max_tokens={args.max_tokens} "
           f"price(in,out,cached)/M={price} max_usd={args.max_usd} max_requests={args.max_requests}", flush=True)
 
     sandbox = make_sandbox(args.sandbox)
@@ -336,13 +500,14 @@ def main(argv=None) -> dict:
         if not ok:
             sys.exit(3)
         budget = Budget(args.max_requests, args.max_usd, price)
+        budget.usd = sum(r.get("usd", 0.0) for r in read_jsonl(records_path))  # a resumed run keeps its spend
         wlock = threading.Lock()
 
-        def work(pair):
-            i, it = pair
+        def work(triple):
+            i, it, s = triple
             if budget.exhausted:
                 return None
-            rec = run_item(it, i, client, args, budget, sandbox, price)
+            rec = run_item(it, i, client, args, budget, sandbox, price, seed=s)
             with wlock:
                 with open(records_path, "a") as f:
                     f.write(json.dumps({k: v for k, v in rec.items() if k != "messages"}, default=str) + "\n")
@@ -360,9 +525,14 @@ def main(argv=None) -> dict:
         sandbox.close()
 
     records = read_jsonl(records_path)
-    records = [r for r in records if r["id"] in {it["id"] for it in items}]
+    records = [r for r in records if r["id"] in {it["id"] for it in items} and r.get("seed", args.seed) in seeds]
     conditions = {"model": args.model, "provider": args.provider, "items": str(args.items), "n": len(items),
-                  "offset": args.offset, "seed": args.seed, "max_turns": args.max_turns,
+                  "offset": args.offset, "seed": args.seed, "seeds": seeds, "max_turns": args.max_turns,
+                  "thinking": args.thinking, "reasoning_effort": args.reasoning_effort,
+                  "omit_sampling": args.omit_sampling, "thinking_body": args.thinking_body,
+                  "ids_file": args.ids_file, "smoke": args.smoke,
+                  "rate": {"rpm": args.rpm_limit, "tpm": args.tpm_limit, "frac": args.rate_frac,
+                           "window_s": args.rate_window_s},
                   "prompt_variant": args.prompt_variant, "turn_reminder": args.turn_reminder,
                   "final_answer_on_limit": args.final_answer_on_limit, "stateful_sandbox": args.stateful_sandbox,
                   "sci_libs": args.sci_libs, "temperature": args.temperature, "top_p": args.top_p,
@@ -376,6 +546,25 @@ def main(argv=None) -> dict:
                          "usd": round(budget.usd, 6), "max_usd": args.max_usd, "budget_hit": budget.exhausted}
     (out / "result.json").write_text(json.dumps(summary, indent=2, default=str))
     print(json.dumps({k: v for k, v in summary.items() if k not in ("per_template", "conditions")}, default=str))
+    if args.ledger:
+        all_recs = read_jsonl(records_path)
+        with open(args.ledger, "a") as f:
+            f.write(json.dumps({"out": str(out), "model": args.model, "provider": args.provider,
+                                "usd": round(sum(r.get("usd", 0.0) for r in all_recs), 6),
+                                "episodes": len(all_recs), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+    if args.smoke:
+        sm = projected_cost(records, n_full)
+        sm.update(model=args.model, thinking=args.thinking, run_cap_usd=args.max_usd,
+                  completion_tokens_per_episode=round(summary["completion_tokens"] / max(1, len(records))),
+                  reasoning_seen=any(r.get("reasoning_seen") for r in records),
+                  reasoning_tokens_per_episode=round(sum(r.get("reasoning_tokens", 0) for r in records) / max(1, len(records))))
+        (out / "smoke.json").write_text(json.dumps(sm, indent=2))
+        print(f"[compare] SMOKE: ${sm['usd_per_episode']:.4f}/episode -> projected ${sm['projected_usd']:.2f} for "
+              f"{n_full} episodes (cap ${args.max_usd:.2f}); thinking={args.thinking} reasoning_seen={sm['reasoning_seen']} "
+              f"reasoning_tok/ep={sm['reasoning_tokens_per_episode']}", flush=True)
+        if sm["projected_usd"] > args.max_usd:
+            print("[compare] SMOKE: projected cost exceeds the run cap: STOP, do not run the full subset", flush=True)
+            sys.exit(4)
     return summary
 
 
