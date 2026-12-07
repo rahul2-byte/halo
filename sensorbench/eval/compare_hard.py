@@ -84,6 +84,37 @@ def episode_stats(eps: list[dict]) -> dict:
     }
 
 
+GATE_MAX_RATE_PCT = 1.0  # capped-reply gate: a model whose capped-reply rate is above 1% is REJECTED
+
+
+def capped_reply(m: dict) -> bool:
+    """A capped reply: an assistant reply that hit max_tokens (finish_reason 'length') with empty content and no tool call."""
+    return (m.get("role") == "assistant" and m.get("finish_reason") == "length"
+            and not (m.get("content") or "").strip() and not m.get("tool_calls"))
+
+
+def capped_gate(eps: list[dict]) -> dict:
+    """Gate per model. Rate = capped replies / total episodes (the gate). Episode share = episodes with >=1 capped reply
+    / episodes (secondary, reported only). REJECTED when rate > 1%; exactly 1% passes. Integer comparison, no float."""
+    n = len(eps)
+    per_ep = [sum(capped_reply(m) for m in (e.get("messages") or [])) for e in eps]
+    capped, capped_eps = sum(per_ep), sum(1 for c in per_ep if c > 0)
+    if not n:
+        return {"episodes": 0, "capped_replies": 0, "capped_episodes": 0, "reply_rate_pct": None,
+                "episode_share_pct": None, "threshold_pct": GATE_MAX_RATE_PCT, "verdict": "n/a"}
+    rejected = capped * 100 > GATE_MAX_RATE_PCT * n
+    return {"episodes": n, "capped_replies": capped, "capped_episodes": capped_eps,
+            "reply_rate_pct": round(100 * capped / n, 2), "episode_share_pct": round(100 * capped_eps / n, 2),
+            "threshold_pct": GATE_MAX_RATE_PCT, "verdict": "REJECTED" if rejected else "PASS"}
+
+
+def gate_cell(g: dict) -> str:
+    if g["verdict"] == "n/a":
+        return "n/a"
+    return (f"{g['verdict']}: {g['capped_replies']}/{g['episodes']} replies ({g['reply_rate_pct']}%), "
+            f"episodes {g['capped_episodes']}/{g['episodes']} ({g['episode_share_pct']}%)")
+
+
 def completeness(eps: list[dict], ids: list[str]) -> dict:
     seeds = sorted({e["seed"] for e in eps})
     keys = Counter((e["id"], e["seed"]) for e in eps)
@@ -154,7 +185,7 @@ def report(items_path: Path, runs: dict[str, Path], baseline: str | None, allow_
            "scored": sorted(data), "partial_allowed": allow_partial, "models": {}}
     strata = sorted({r["stratum"] for r in items.values()}) if all("stratum" in r for r in items.values()) else []
     for name, eps in data.items():
-        m = {"overall": episode_stats(eps), "per_stratum": {}, "per_template": {}}
+        m = {"overall": episode_stats(eps), "capped_gate": capped_gate(eps), "per_stratum": {}, "per_template": {}}
         for s in strata:
             m["per_stratum"][s] = episode_stats([e for e in eps if items[e["id"]].get("stratum") == s])
         by_t = defaultdict(list)
@@ -181,12 +212,12 @@ def to_markdown(rep: dict) -> str:
     if not models:
         return "\n".join(L + ["", "No complete run: nothing scored."])
     strata = sorted({s for m in models.values() for s in m["per_stratum"]})
-    L += ["", "## Headline", "", "| run | acc | " + " | ".join(strata) + " | no-answer | tool calls | code err % | sandbox kills | compl tok | reasoning tok |",
-          "|---" * (8 + len(strata)) + "|"]
+    L += ["", "## Headline", "", "| run | acc | " + " | ".join(strata) + " | no-answer | tool calls | code err % | sandbox kills | compl tok | reasoning tok | capped-reply gate (max 1%) |",
+          "|---" * (9 + len(strata)) + "|"]
     for n, m in models.items():
         o = m["overall"]
         L.append(f"| {n} | {o['acc']} | " + " | ".join(f"{m['per_stratum'][s].get('acc')} (n={m['per_stratum'][s].get('n')})" for s in strata)
-                 + f" | {o['no_answer_pct']}% | {o['tool_calls_mean']} | {o['code_error_pct']} | {o['sandbox_kills']} ({o['sandbox_kill_pct']}%, {o['sandbox_contention']}) | {o['completion_tokens_mean']} | {o['reasoning_tokens_mean']} |")
+                 + f" | {o['no_answer_pct']}% | {o['tool_calls_mean']} | {o['code_error_pct']} | {o['sandbox_kills']} ({o['sandbox_kill_pct']}%, {o['sandbox_contention']}) | {o['completion_tokens_mean']} | {o['reasoning_tokens_mean']} | {gate_cell(m['capped_gate'])} |")
     L += ["", "## Failure causes (episodes)", ""]
     for n, m in models.items():
         L.append(f"- **{n}**: " + ", ".join(f"{k} {v}" for k, v in m["overall"]["causes"].items()))
