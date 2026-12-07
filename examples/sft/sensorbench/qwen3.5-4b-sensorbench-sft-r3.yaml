@@ -42,13 +42,13 @@ lora_target_modules:
 
 # --- Training ---
 seed: 42
-num_train_epochs: 3.0
+num_train_epochs: 2.0                     # 2 not 3: start is RL-tuned; full-strength SFT v1 cut held-out 74->54 (runs/diagnosis_gap.md)
 per_device_train_batch_size: 1             # one packed row (up to 32k tokens) per GPU per micro-batch
 gradient_accumulation_steps: 1             # 4 GPUs x 1 x 1 = 4 packed rows per optimizer step, as the q35 SFT v3 run
 per_device_eval_batch_size: 1
 gradient_checkpointing_kwargs:
   use_reentrant: false
-learning_rate: 2.0e-4
+learning_rate: 1.0e-4                      # half the base-model recipe, same reason
 lr_scheduler_type: cosine
 warmup_steps: 10
 
