@@ -35,6 +35,8 @@ def argv_for(cfg: dict, name: str, smoke: bool) -> list[str]:
         a += ["--thinking-body", json.dumps(m["thinking_body"])]
     if m.get("omit_sampling"):
         a.append("--omit-sampling")
+    if m.get("keep_reasoning") is True:
+        a.append("--keep-reasoning")
     if smoke:
         a += ["--smoke", str(run["smoke_items"])]
     return a

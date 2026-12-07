@@ -50,7 +50,8 @@ from sensorbench.sandbox import SandboxInfraError, make_sandbox  # noqa: E402
 
 BIGMODEL_ROOT = (WHITE / "runs" / "bigmodel").resolve()
 EVAL_HARD_ROOT = (WHITE / "runs" / "eval_hard_v1").resolve()
-OUT_ROOTS = (BIGMODEL_ROOT, EVAL_HARD_ROOT)
+SFT_R3_ROOT = (WHITE / "runs" / "sft_r3").resolve()
+OUT_ROOTS = (BIGMODEL_ROOT, EVAL_HARD_ROOT, SFT_R3_ROOT)
 SCHEMA = "bigmodel-compare/v1"
 
 # USD per 1M tokens (input, output, cached input) for the compared models, from Nebius Token Factory
@@ -179,10 +180,15 @@ def load_env(path: Path) -> None:
             os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
 
 
-def msg_to_dict(msg) -> dict:
+def msg_to_dict(msg, keep_reasoning: bool = False) -> dict:
     calls = [{"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
              for tc in (getattr(msg, "tool_calls", None) or [])]
-    return {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
+    out = {"content": getattr(msg, "content", None) or "", "tool_calls": calls or None}
+    if keep_reasoning:
+        reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+        if reasoning:
+            out["reasoning"] = reasoning
+    return out
 
 
 def thinking_body(provider: str, thinking: str, reasoning_effort: str | None) -> dict:
@@ -227,8 +233,10 @@ def make_policy(client, args, budget: Budget, seed: int, usage: dict):
                     args.provider, getattr(args, "thinking", "default"), getattr(args, "reasoning_effort", None))
                 if body:
                     kw["extra_body"] = body
+                # the eval never sent reasoning back; --keep-reasoning only stores it, so strip it from the request
+                wire = [{k: v for k, v in m.items() if k != "reasoning"} for m in messages]
                 resp = client.chat.completions.create(
-                    model=args.model, messages=messages, seed=seed, timeout=args.request_timeout,
+                    model=args.model, messages=wire, seed=seed, timeout=args.request_timeout,
                     max_tokens=args.max_tokens, **kw)
                 usd = budget.add(resp.usage)
                 if ev is not None:
@@ -237,8 +245,8 @@ def make_policy(client, args, budget: Budget, seed: int, usage: dict):
                 usage["completion"] += int(getattr(resp.usage, "completion_tokens", 0) or 0)
                 usage["usd"] += usd
                 usage["reasoning"] = usage.get("reasoning", 0) + reasoning_tokens_of(resp.usage)
-                out = msg_to_dict(resp.choices[0].message)
                 msg = resp.choices[0].message
+                out = msg_to_dict(msg, keep_reasoning=getattr(args, "keep_reasoning", False))
                 if getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None):
                     usage["reasoning_seen"] = True
                 out["finish_reason"] = getattr(resp.choices[0], "finish_reason", None)
@@ -429,6 +437,8 @@ def main(argv=None) -> dict:
                     help="do not send temperature/top_p (for APIs that reject them); recorded in conditions")
     ap.add_argument("--thinking-body", dest="thinking_body", default=None,
                     help="JSON extra_body sent verbatim instead of the built-in thinking switch (per-model config value)")
+    ap.add_argument("--keep-reasoning", dest="keep_reasoning", action="store_true",
+                    help="store the provider's reasoning text on assistant messages under 'reasoning' (off: unchanged output)")
     ap.add_argument("--ids-file", dest="ids_file", default=None, help="only these item ids (one per line), in file order")
     ap.add_argument("--rpm-limit", dest="rpm_limit", type=int, default=0, help="provider requests/window (0 = no pacing)")
     ap.add_argument("--tpm-limit", dest="tpm_limit", type=int, default=0, help="provider tokens/window")
