@@ -96,6 +96,7 @@ case "$CFG_PATH" in "$REPO_ROOT"/*) CFG="${CFG_PATH#"$REPO_ROOT"/}";; *) echo "c
 
 GROUP="${GROUP:-sb-grpo-$(date -u +%m%d%H%M%S)}"   # unique per run: a stale group must not pin the location
 TRAINER_MIN="${TRAINER_MIN:-}"; VLLM_MIN="${VLLM_MIN:-}"   # defaults below, once MAX_STEPS and STEP_S_EST are known
+SCHED_MAX_MIN="${SCHED_MAX_MIN:-8}"   # the SCHEDULING guard in the watch loop (header line 17)
 TRAINER_FLAVOR="${TRAINER_FLAVOR:-rtx-pro-6000}"; VLLM_FLAVOR="${VLLM_FLAVOR:-rtx-pro-6000}"
 TRAINER_RATE="${TRAINER_RATE:-$(flavor_rate "$TRAINER_FLAVOR")}"
 VLLM_RATE_SET="${VLLM_RATE:-}"; VLLM_UTIL_SET="${VLLM_UTIL:-}"

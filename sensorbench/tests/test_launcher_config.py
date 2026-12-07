@@ -61,3 +61,11 @@ def test_launcher_has_no_fallback_default_and_no_home_path():
 def test_launcher_runs_the_rule19_guard_before_any_hf_call():
     launcher = (HF_JOBS / "env_grpo_ng.sh").read_text()
     assert launcher.index("lora_guard \"$CFG_PATH\"") < launcher.index("hf jobs run")
+
+
+def test_scheduling_guard_limit_has_a_default_before_its_first_use():
+    # set -u: an undefined SCHED_MAX_MIN in the watch loop killed a live launch (cancelled both jobs, 2026-12-08).
+    launcher = (HF_JOBS / "env_grpo_ng.sh").read_text()
+    default = re.search(r'^SCHED_MAX_MIN="\$\{SCHED_MAX_MIN:-\d+\}"', launcher, re.M)
+    first_use = re.search(r"\$\{?SCHED_MAX_MIN\b", launcher)
+    assert default and first_use and default.start() < first_use.start()
