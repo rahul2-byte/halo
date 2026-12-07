@@ -25,7 +25,7 @@ WHITE = ROOT.parent  # runs/ sits beside halo-private
 sys.path.insert(0, str(ROOT))
 
 from sensorbench.eval import run_hard_api  # noqa: E402
-from sensorbench.eval.run_eval import forbidden_train_templates  # noqa: E402
+from sensorbench.eval.run_eval import MIN_HELDOUT_SET, heldout_set, is_heldout  # noqa: E402,F401 (MIN_HELDOUT_SET: tests)
 from sensorbench.scripts import compare_models, teacher_traces  # noqa: E402
 
 MODEL = "qwen38_27b"
@@ -303,23 +303,6 @@ def episode_view(messages: list[dict]) -> dict:
 def is_correct(rec: dict) -> bool:
     return (not rec.get("failure") and bool(rec.get("completed")) and float(rec.get("objective") or 0) >= 1.0
             and int(rec.get("n_tool_calls") or 0) >= 1)
-
-
-MIN_HELDOUT_SET = 9  # forbidden_train_templates(): 7 held-out v1/v2 ids + 2 opsd real ids; a smaller set means the import failed
-
-
-def heldout_set() -> set[str]:
-    """forbidden_train_templates(), refusing a set that is too small (the generator import failed and the fallback ran)."""
-    out = forbidden_train_templates()
-    if len(out) < MIN_HELDOUT_SET:
-        raise SystemExit(f"held-out set has {len(out)} ids (< {MIN_HELDOUT_SET}): generator import failed")
-    return out
-
-
-def is_heldout(template, heldout: set[str]) -> bool:
-    if template is None:
-        raise SystemExit("episode or item without a template id")
-    return str(template) in heldout or str(template).startswith("opsd.")
 
 
 def resent_failing_code(calls: list[dict]) -> bool:

@@ -111,6 +111,23 @@ def forbidden_train_templates() -> set[str]:
     return out
 
 
+MIN_HELDOUT_SET = 9  # forbidden_train_templates(): 7 held-out v1/v2 ids + 2 opsd real ids; a smaller set means an import failed
+
+
+def heldout_set() -> set[str]:
+    """forbidden_train_templates(), refusing a set that is too small (a generator import failed and the fallback ran)."""
+    out = forbidden_train_templates()
+    if len(out) < MIN_HELDOUT_SET:
+        raise SystemExit(f"held-out set has {len(out)} ids (< {MIN_HELDOUT_SET}): generator import failed")
+    return out
+
+
+def is_heldout(template, heldout: set[str]) -> bool:
+    if template is None:
+        raise SystemExit("episode or item without a template id")
+    return str(template) in heldout or str(template).startswith("opsd.")
+
+
 def tool_calls_left(messages: list[dict], max_turns: int, forced_final: bool, upto: int) -> int:
     """Tool calls the model may still make after the tool turn that ends at ``messages[upto]``.
     run_episode gives max_turns replies; the last must be the answer unless a forced final reply follows."""

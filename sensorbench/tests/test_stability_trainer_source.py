@@ -72,10 +72,10 @@ def test_c2b_config_carries_the_fixes_and_lora_r64():
     assert int(values["warmup_steps"]) == 3
     assert int(values["save_steps"]) == 3
     assert int(values["save_total_limit"]) == 10
-    assert int(values["max_steps"]) == 57
+    assert int(values["max_steps"]) == 48
     assert values["hub_model_id"] == "rahulsingh22/sensorbench-q35-rl-c2b"
     assert int(values["lora_r"]) == 64 and int(values["lora_alpha"]) == 128
-    assert values["model_name_or_path"] == "rahulsingh22/sensorbench-q35-rl-c1-merged"
+    assert values["model_name_or_path"] == "rahulsingh22/sensorbench-q35-rl-c1-merged-r10"
     assert "efficiency_overlong_penalty: 0.2" in C2B.read_text()
     modules = re.findall(r"^- (\w+_proj|in_proj_\w+|out_proj)$", C2B.read_text(), re.M)
     assert len(modules) == 12

@@ -80,7 +80,7 @@ def test_c2b_config_carries_the_agreed_values():
         return match.group(1)
 
     assert value("rollout_top_p") == "1.0"
-    assert value("max_steps") == "57"
+    assert value("max_steps") == "48"
     assert value("lora_r") == "64"
     assert value("lora_alpha") == "128"
     assert value("save_steps") == "3"

@@ -7,4 +7,5 @@ DATA=/workspace/data/sensorbench_sft
 mkdir -p "$DATA"
 hf download "${DATA_REPO:?}" --repo-type dataset --include "sft/*" --local-dir "$DATA" >/dev/null
 wc -l "$DATA/sft/sft_traces.jsonl"
+python -m sensorbench.scripts.check_train_dataset "$DATA/sft/sft_traces.jsonl"  # held-out guard, before any GPU step
 exec halo launch sft "$CFG" -n "${NPROC:-1}" -- "$@"

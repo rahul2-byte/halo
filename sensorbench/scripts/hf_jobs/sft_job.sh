@@ -21,6 +21,8 @@ EXTRA=(); ATTN_VAL="$(flavor_attn "$FLAVOR")"
 DATA_REPO="${DATA_REPO:-$SB_NS/sensorbench}"
 TRACES="${TRACES:-$REPO_ROOT/data/sensorbench/sft_traces.jsonl}"
 ROWS="$(wc -l < "$TRACES")"
+# Held-out guard on the exact file that is uploaded and trained (refuses a held-out template; sensorbench/scripts/check_train_dataset.py).
+PYTHONPATH="$REPO_ROOT" uv run --offline --no-project --python 3.12 --with pandas==2.3.3,numpy==2.4.6 python -m sensorbench.scripts.check_train_dataset "$TRACES"
 if [ -z "${TIMEOUT_MIN:-}" ]; then
   TIMEOUT_MIN="$(python3 - "$ROWS" "${EPOCHS:-3}" "$NGPU" "${SEC_PER_ROW_EPOCH:-0.214}" "${DP_EFF:-0.9}" <<'PY'
 import math, sys
