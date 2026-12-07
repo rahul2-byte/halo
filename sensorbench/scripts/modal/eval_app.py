@@ -6,6 +6,7 @@ Launched by eval_modal.sh (do not run by hand). Config comes from env vars read 
   VLLM_REASONING_PARSER, VLLM_TOOL_PARSER, VLLM_SERVE_EXTRA, VLLM_MAX_MODEL_LEN, GPU_UTIL (model-specific serve settings).
   EVAL_SAFETY_MARGIN_S (default 240): the eval stops this long before Modal's timeout. EVAL_UPLOAD_EVERY_S (unset = off):
   upload the partial run dir this often. Both are read in the container.
+  EVAL_CPU (default 12 cores) and SB_SANDBOX_SLOTS (default EVAL_CPU - 4): see the CPU note below.
   Speed knobs already in eval.sh: --offset K, --n N (sharding), --concurrency C; GPU=H100 selects the H100.
 HF_TOKEN is passed to the function as a call argument over Modal's encrypted channel (never written to disk or printed).
 The container stdout is the log; the RESULT_JSON / SWEEP_RESULT_JSON line is also returned and printed locally.
@@ -55,6 +56,15 @@ hf_cache = modal.Volume.from_name("sensorbench-hf-cache", create_if_missing=True
 VCACHE = "/vcache"
 vllm_cache = modal.Volume.from_name("sensorbench-vllm-cache", create_if_missing=True)
 MODAL_TIMEOUT_S = max(TIMEOUT_MIN, 1) * 60
+# CPU per concurrent sandbox (2026-12-07): with cpu=8 and 40 episodes in flight, 25 of 1493 rl_c1 tool calls (1.7%)
+# hit the 10 s wall-clock kill; the same items at concurrency 1 had 0. Modal's cpu= is physical cores. Sandbox calls
+# that execute at once are capped at SB_SANDBOX_SLOTS (run_eval --sandbox_slots); episodes still run --concurrency at
+# once and only code execution queues, outside the 10 s timer. EVAL_CPU - slots cores stay free for vLLM + the loop.
+# Cost: +4 cores over the old cpu=8, about $0.05 per 15-min eval (Modal CPU ~ $0.047/core/h; not re-fetched).
+EVAL_CPU = int(os.environ.get("EVAL_CPU") or 12)
+SANDBOX_SLOTS = int(os.environ.get("SB_SANDBOX_SLOTS") or max(1, EVAL_CPU - 4))
+if not 1 <= SANDBOX_SLOTS <= EVAL_CPU:
+    raise SystemExit(f"SB_SANDBOX_SLOTS={SANDBOX_SLOTS} must be 1..EVAL_CPU={EVAL_CPU} (one core per executing sandbox)")
 # Modal's timeout counts from container start; the eval deadline is derived from this moment (eval.sh reads it through
 # sensorbench/eval/deadline.py, so the deadline cannot outlive the container).
 _CONTAINER_START = time.time()
@@ -124,7 +134,7 @@ def _commit(vol: modal.Volume, what: str) -> None:
         print(f"[modal] {what} commit failed: {type(exc).__name__}: {exc}", flush=True)
 
 
-@app.function(volumes={CACHE: hf_cache, VCACHE: vllm_cache}, gpu=GPU, timeout=MODAL_TIMEOUT_S, cpu=8, memory=65536)
+@app.function(volumes={CACHE: hf_cache, VCACHE: vllm_cache}, gpu=GPU, timeout=MODAL_TIMEOUT_S, cpu=EVAL_CPU, memory=65536)
 def run_eval(model: str, eval_args: list[str], env: dict) -> dict:
     t0 = time.time()
     full_env = {**os.environ, **env, "HF_HOME": f"{CACHE}/hf", "HF_HUB_CACHE": f"{CACHE}/hf/hub", "LORA_DIR": f"{CACHE}/sb_lora",
@@ -165,6 +175,8 @@ def main():
             env[k] = os.environ[k]
     # The container re-imports this file without TIMEOUT_MIN, so its own MODAL_TIMEOUT_S would be the 60 s fallback.
     env["MODAL_TIMEOUT_S"] = str(MODAL_TIMEOUT_S)
+    env["SB_SANDBOX_SLOTS"] = str(SANDBOX_SLOTS)  # read by run_eval (default of --sandbox_slots)
+    print(f"[modal] cpu={EVAL_CPU} cores, sandbox slots={SANDBOX_SLOTS}", flush=True)
     if env.get("ITEMS_TAR") and "DATA_REPO" not in env:
         env["DATA_REPO"] = "rahulsingh22/sensorbench"
     out = run_eval.remote(model, eval_args, env)

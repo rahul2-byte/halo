@@ -21,6 +21,8 @@ import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from sensorbench.sandbox import count_kills, kill_verdict
+
 N_BOOT = 10_000
 MAX_TOKENS = 8192
 MAX_TURNS = 16
@@ -66,12 +68,16 @@ def episode_stats(eps: list[dict]) -> dict:
     calls = [e.get("n_tool_calls", 0) for e in eps]
     errs = sum(e.get("n_errors", 0) for e in eps)
     answered = [e for e in eps if e.get("format_ok")]
+    # sandbox time-limit kills (CPU contention check, 2026-12-07): from n_kills, else counted from the messages
+    kills = kill_verdict(sum(e["n_kills"] if "n_kills" in e else count_kills(e.get("messages")) for e in eps), sum(calls))
     return {
         "n": n, "acc": round(100 * sum(e["objective"] for e in eps) / n, 1),
         "no_answer_pct": round(100 * (n - len(answered)) / n, 1),
         "acc_among_answered": round(100 * sum(e["objective"] for e in answered) / len(answered), 1) if answered else None,
         "tool_calls_mean": round(statistics.mean(calls), 2),
         "code_error_pct": round(100 * errs / max(1, sum(calls)), 1),
+        "sandbox_kills": kills["sandbox_kills"], "sandbox_kill_pct": round(100 * kills["sandbox_kill_rate"], 2),
+        "sandbox_contention": kills["sandbox_contention"],
         "completion_tokens_mean": round(statistics.mean(e.get("completion_tokens", 0) or 0 for e in eps)),
         "reasoning_tokens_mean": round(statistics.mean(e.get("reasoning_tokens", 0) or 0 for e in eps)),
         "causes": dict(Counter(cause(e) for e in eps if e["objective"] < 1).most_common()),
@@ -175,12 +181,12 @@ def to_markdown(rep: dict) -> str:
     if not models:
         return "\n".join(L + ["", "No complete run: nothing scored."])
     strata = sorted({s for m in models.values() for s in m["per_stratum"]})
-    L += ["", "## Headline", "", "| run | acc | " + " | ".join(strata) + " | no-answer | tool calls | code err % | compl tok | reasoning tok |",
-          "|---" * (7 + len(strata)) + "|"]
+    L += ["", "## Headline", "", "| run | acc | " + " | ".join(strata) + " | no-answer | tool calls | code err % | sandbox kills | compl tok | reasoning tok |",
+          "|---" * (8 + len(strata)) + "|"]
     for n, m in models.items():
         o = m["overall"]
         L.append(f"| {n} | {o['acc']} | " + " | ".join(f"{m['per_stratum'][s].get('acc')} (n={m['per_stratum'][s].get('n')})" for s in strata)
-                 + f" | {o['no_answer_pct']}% | {o['tool_calls_mean']} | {o['code_error_pct']} | {o['completion_tokens_mean']} | {o['reasoning_tokens_mean']} |")
+                 + f" | {o['no_answer_pct']}% | {o['tool_calls_mean']} | {o['code_error_pct']} | {o['sandbox_kills']} ({o['sandbox_kill_pct']}%, {o['sandbox_contention']}) | {o['completion_tokens_mean']} | {o['reasoning_tokens_mean']} |")
     L += ["", "## Failure causes (episodes)", ""]
     for n, m in models.items():
         L.append(f"- **{n}**: " + ", ".join(f"{k} {v}" for k, v in m["overall"]["causes"].items()))

@@ -23,7 +23,8 @@ from sensorbench import prompts
 from sensorbench.env import run_episode, turn_list
 from sensorbench.eval.vllm_metrics import start_poller
 from sensorbench.grader import episode_stats
-from sensorbench.sandbox import SandboxInfraError, harden_paths, make_sandbox
+from sensorbench.sandbox import (SandboxInfraError, count_kills, default_exec_slots, harden_paths, kill_verdict,
+                                 limit_exec, make_sandbox)
 
 DEFAULT_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}
 
@@ -169,10 +170,11 @@ def _group(records: list[dict], key: str) -> dict[str, dict]:
     return {k: {"accuracy": _mean(x["objective"] for x in v), "n": len(v)} for k, v in sorted(groups.items())}
 
 
-def aggregate(records: list[dict], heldout: set[str] | None = None) -> dict:
+def aggregate(records: list[dict], heldout: set[str] | None = None, require_kills: bool = False) -> dict:
     """``records``: one per (item, seed) with keys id, seed, template, family, tier, objective, format_ok,
     n_tool_calls, n_errors, completion_tokens, failure (None | 'api' | 'sandbox'). Failures score 0 in ``accuracy``;
-    ``accuracy_excl_failures`` drops them."""
+    ``accuracy_excl_failures`` drops them. ``require_kills`` (run_eval's own report): every record must carry
+    ``n_kills``, else no score is reported; without it, records missing ``n_kills`` give sandbox_contention 'unknown'."""
     heldout = heldout or set()
     seeds = sorted({r["seed"] for r in records})
     per_seed = {s: _mean(r["objective"] for r in records if r["seed"] == s) for s in seeds}
@@ -187,6 +189,12 @@ def aggregate(records: list[dict], heldout: set[str] | None = None) -> dict:
         if r["failure"]:
             fails[r["failure"]] += 1
     sessions = [r for r in records if len(r.get("turn_scores") or []) > 1]
+    if all("n_kills" in r for r in records):
+        kills = kill_verdict(sum(r["n_kills"] for r in records), sum(r["n_tool_calls"] for r in records))
+    elif require_kills:  # rule: no score without a sandbox-kill count (CPU contention check, 2026-12-07)
+        raise ValueError("aggregate: every record needs n_kills (sandbox time-limit kills); refusing to report a score")
+    else:
+        kills = {"sandbox_kills": None, "sandbox_kill_rate": None, "sandbox_contention": "unknown"}
     return {
         "n_items": len({r["id"] for r in records}),
         "n_episodes": len(records),
@@ -205,6 +213,7 @@ def aggregate(records: list[dict], heldout: set[str] | None = None) -> dict:
         "avg_completion_tokens": _mean(r["completion_tokens"] for r in records),
         "avg_reasoning_tokens": _mean(float(r.get("reasoning_tokens") or 0) for r in records),
         "failures": {"total": sum(fails.values()), **fails},
+        **kills,
         **({"session_accuracy": _mean(float(r["session_correct"]) for r in sessions),
             "turn_accuracy": _mean(s for r in sessions for s in r["turn_scores"]), "n_sessions": len(sessions)}
            if sessions else {}),
@@ -227,6 +236,9 @@ def format_table(summary: dict) -> str:
                  f"tool_errors {summary['avg_tool_errors']:.2f}  completion_tokens {summary['avg_completion_tokens']:.0f}  "
                  f"reasoning_tokens {summary['avg_reasoning_tokens']:.0f}  "
                  f"failures {summary['failures']}")
+    if summary.get("sandbox_kills") is not None:
+        lines.append(f"sandbox kills {summary['sandbox_kills']} ({summary['sandbox_kill_rate']*100:.2f}% of tool calls): "
+                     f"{summary['sandbox_contention']}")
     return "\n".join(lines)
 
 
@@ -305,6 +317,7 @@ async def run_one(client, item: dict, idx: int, seed: int, args, sandbox, pool, 
         "tier": item.get("tier"), "schema_id": item.get("schema_id"), "objective": float(objective),
         "completed": bool(completed), "format_ok": bool(stats.get("format_ok")),
         "n_tool_calls": stats.get("n_tool_calls", 0), "n_errors": stats.get("n_errors", 0),
+        "n_kills": count_kills(messages),
         "completion_tokens": state["tokens"], "reasoning_tokens": state["reasoning_tokens"], "failure": failure, "error": err,
         "forced_final": forced, "turn_scores": turn_scores, "session_correct": all(s >= 1.0 for s in turn_scores),
         "turns": turns, "replies": state["replies"], "retries": state["retries"],
@@ -445,6 +458,9 @@ def main(argv=None) -> dict:
     ap.add_argument("--final_answer_on_limit", action="store_true",
                     help="if the tool-call limit is hit without an answer, ask once more with tools disabled")
     ap.add_argument("--sandbox", default="auto")
+    ap.add_argument("--sandbox_slots", type=int, default=None,
+                    help="max sandbox calls executing at once (0 = no cap); default SB_SANDBOX_SLOTS, else CPUs - 2. "
+                    "Episodes still run --concurrency at once; only code execution queues, outside the 10 s timer")
     ap.add_argument("--stateful_sandbox", action="store_true",
                     help="persistent notebook-style python session per episode (variables/imports survive between calls)")
     ap.add_argument("--sci_libs", action="store_true",
@@ -475,7 +491,11 @@ def main(argv=None) -> dict:
         sys.exit("[eval] no items selected (check --offset/--templates)")
     sandbox = make_sandbox(args.sandbox)
     backend = getattr(sandbox, "name", type(sandbox).__name__)
-    print(f"[eval] model={args.model} items={len(items)} seeds={args.seeds_list} sandbox={backend}", flush=True)
+    if args.sandbox_slots is None:
+        args.sandbox_slots = default_exec_slots()
+    sandbox = limit_exec(sandbox, args.sandbox_slots)
+    print(f"[eval] model={args.model} items={len(items)} seeds={args.seeds_list} sandbox={backend} "
+          f"sandbox_slots={args.sandbox_slots or 'uncapped'} concurrency={args.concurrency}", flush=True)
     if backend == "uidjail" and os.geteuid() == 0:
         harden_paths(data_root)  # jail uid must not read other items' CSVs / answers
 
@@ -499,20 +519,29 @@ def main(argv=None) -> dict:
         sandbox.close()
     status = dict(getattr(run_all, "status", {}))
 
-    summary = aggregate(records, heldout_templates(args.split))
+    summary = aggregate(records, heldout_templates(args.split), require_kills=True)
     n_api = sum(1 for r in records if r["failure"] == "api")
     api_rate = n_api / len(records) if records else 1.0
     status["api_fail_rate"] = api_rate
-    status["ok"] = bool(records) and not status.get("server_dead") and api_rate <= args.max_api_fail_rate
+    status["sandbox_contention"] = summary["sandbox_contention"]
+    if isinstance(getattr(sandbox, "stats", None), dict):
+        status["sandbox_max_slot_wait_s"] = round(sandbox.stats["max_wait_s"], 2)
+    status["ok"] = (bool(records) and not status.get("server_dead") and api_rate <= args.max_api_fail_rate
+                    and summary["sandbox_contention"] != "failed")
     conditions = {"model": args.model, "split": args.split, "n": len(items), "offset": args.offset, "templates": sorted(sel_templates), "seeds": args.seeds_list,
                   "max_turns": args.max_turns, "temperature": args.temperature, "top_p": args.top_p,
                   "max_tokens": args.max_tokens, "prompt_variant": args.prompt_variant, "turn_reminder": args.turn_reminder,
                   "final_answer_on_limit": args.final_answer_on_limit, "sandbox_backend": backend, "stateful_sandbox": args.stateful_sandbox, "sci_libs": args.sci_libs, "concurrency": args.concurrency,
+                  "sandbox_slots": args.sandbox_slots,
                   "deadline_s": args.deadline_s, "system_prompt_sha": hashlib.sha256(prompts.PROMPT_VARIANTS[args.prompt_variant].encode()).hexdigest()[:12]}
     result = {"conditions": conditions, "summary": summary, "status": status}
     (out / "result.json").write_text(json.dumps(result, indent=2, default=str))
     print(format_table(summary))
     print(f"[eval] wrote {out/'result.json'} and trajectories.jsonl")
+    if summary["sandbox_contention"] != "ok":
+        print(f"[eval] WARNING: sandbox {summary['sandbox_contention']}: {summary['sandbox_kills']} time-limit kills = "
+              f"{summary['sandbox_kill_rate']:.1%} of tool calls (CPU contention? lower --sandbox_slots)",
+              file=sys.stderr, flush=True)
     if not status["ok"]:
         print(f"[eval] FAILED: server_dead={status.get('server_dead')} api_fail_rate={api_rate:.0%} "
               f"(max {args.max_api_fail_rate:.0%}); partial={status.get('partial')}", file=sys.stderr, flush=True)

@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -722,3 +723,102 @@ def _select_backend(backend: str, memory_mb: int, **options):
         if probe(b):
             return b
     return _unconfined(memory_mb)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# CPU contention guard (2026-12-07). The 10 s limit is wall clock, as the tool description tells the model ("a call is
+# killed after 10 seconds", prompts.py). On the Modal eval (cpu=8, 40 episodes in flight) 25 of 1493 rl_c1 calls (1.7%)
+# were killed; the same items at concurrency 1 had 0 kills. So the cap stays wall clock (task semantics unchanged) and
+# the number of sandbox calls *executing* at once is capped at the CPUs the process may use. Waiting for a slot happens
+# before the call's timer starts, so it never counts against the 10 s.
+# --------------------------------------------------------------------------------------------------------------
+KILL_MARKER = "s time limit and was killed."  # tail of RunResult.render's timeout line (single source for kill counts)
+CONTENDED_KILL_RATE = 0.01  # > 1% of tool calls killed: the run is marked contended (warn)
+FAIL_KILL_RATE = 0.05  # > 5%: the score is not trusted (status ok = False)
+
+
+def is_kill_text(text) -> bool:
+    return isinstance(text, str) and "Execution exceeded the " in text and KILL_MARKER in text
+
+
+def count_kills(messages) -> int:
+    """Tool messages that report a sandbox time-limit kill."""
+    n = 0
+    for m in messages or ():
+        role, content = (m.get("role"), m.get("content")) if isinstance(m, Mapping) else (None, None)
+        if role == "tool" and is_kill_text(content if isinstance(content, str) else str(content)):
+            n += 1
+    return n
+
+
+def kill_verdict(kills: int, tool_calls: int) -> dict:
+    """kills, rate over tool calls, and 'ok' | 'contended' | 'failed' by CONTENDED_KILL_RATE / FAIL_KILL_RATE."""
+    rate = kills / tool_calls if tool_calls else 0.0
+    state = "failed" if rate > FAIL_KILL_RATE else "contended" if rate > CONTENDED_KILL_RATE else "ok"
+    return {"sandbox_kills": int(kills), "sandbox_kill_rate": rate, "sandbox_contention": state}
+
+
+def available_cpus() -> int:
+    """CPUs this process may use: the cgroup v2 quota (cpu.max) if set, else the affinity mask."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()[:2]
+        if quota != "max":
+            n = min(n, max(1, int(int(quota) // int(period))))
+    except (OSError, ValueError):
+        pass
+    return max(1, n)
+
+
+def default_exec_slots(reserve: int = 2) -> int:
+    """SB_SANDBOX_SLOTS if set (0 = no cap), else available_cpus() - ``reserve`` (vLLM + the eval loop), at least 1."""
+    env = os.environ.get("SB_SANDBOX_SLOTS", "").strip()
+    if env:
+        return max(0, int(env))
+    return max(1, available_cpus() - reserve)
+
+
+class _SlotSession:
+    def __init__(self, inner, slots: threading.BoundedSemaphore, stats: dict):
+        self._inner, self._slots, self._stats = inner, slots, stats
+
+    def run(self, code: str, timeout: float = DEFAULT_TIMEOUT) -> RunResult:
+        t = time.monotonic()
+        with self._slots:  # the call's own (wall-clock) timer starts only inside the slot
+            wait = time.monotonic() - t
+            res = self._inner.run(code, timeout=timeout)
+        st = self._stats
+        with st["lock"]:
+            st["max_wait_s"] = max(st["max_wait_s"], wait)
+            st["calls"] += 1
+            st["kills"] += int(bool(res.timed_out))
+        return res
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class SlotLimitedSandbox:
+    """Wraps a backend so at most ``slots`` sandbox calls of this process execute at once (no CPU oversubscription)."""
+
+    def __init__(self, inner, slots: int):
+        if slots < 1:
+            raise ValueError("slots must be >= 1")
+        self._inner, self.slots = inner, slots
+        self._sem = threading.BoundedSemaphore(slots)
+        self.stats = {"calls": 0, "kills": 0, "max_wait_s": 0.0, "lock": threading.Lock()}
+
+    def open_session(self, files: Mapping[str, bytes], stateful: bool = False):
+        inner = self._inner.open_session(files, stateful=True) if stateful else self._inner.open_session(files)
+        return _SlotSession(inner, self._sem, self.stats)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def limit_exec(sandbox, slots: int):
+    """``sandbox`` unchanged when ``slots`` is 0 (no cap), else wrapped in SlotLimitedSandbox."""
+    return sandbox if not slots else SlotLimitedSandbox(sandbox, slots)
