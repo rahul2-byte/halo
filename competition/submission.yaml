@@ -149,7 +149,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -166,19 +166,19 @@ builds_on:
   - "Real sensor data: BDG2, Beijing Multi-Site Air Quality, PLEIA, Open Power System Data (eval items only)"
   - "General checks: IFEval, MMLU-Pro, GSM8K, BFCL v3 (evaluation only)"
        # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/rahulsingh22/sensorbench-writeup"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/RECIPE.md", "competition/WRITEUP.md"]       # paths with logs, traces or profiles
 agents:
   - {name: "Claude Code", model: "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5"}
   - {name: "Codex", model: "gpt-6-luna"}
   - {name: "OpenCode", model: "deepseek-v4.1-flash"}
   # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "The submitted checkpoint is a WiSE-FT blend (40% trained, 60% base) of the RL model. The unblended RL model scored higher on our test (88.02%) but lost 10-13 points on IFEval (thinking off) and MMLU-Pro and did worse than base on unseen question types, so we submit the blend. Full numbers for both are in the writeup."           # free form: anything else the judges should know
+limitations: "With thinking on, the model thinks too long on ordinary questions and hits the 8,192-token limit about twice as often as base: IFEval -21.5 and GSM8K -6.5 with thinking on (replies that finish score the same as base). 2.5% of sensor replies still hit the token limit. Test items come from our own generator. Much bigger models score 97.5-99.5% on this task."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
