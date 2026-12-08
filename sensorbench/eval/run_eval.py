@@ -439,9 +439,24 @@ class TrajectorySink:
         self._f.close()
 
 
+def parse_only_ids(spec: str) -> set[str] | None:
+    """``--only_ids``: comma-separated item ids, or ``@FILE`` with one id per line. Empty means no filter."""
+    spec = spec.strip()
+    if not spec:
+        return None
+    if spec.startswith("@"):
+        ids = [line.strip() for line in Path(spec[1:]).read_text().splitlines() if line.strip()]
+    else:
+        ids = [s.strip() for s in spec.split(",") if s.strip()]
+    if not ids:
+        raise SystemExit("--only_ids: no item ids given")
+    return set(ids)
+
+
 def load_items(path: Path, n: int | None, offset: int = 0, templates: set[str] | None = None,
-               split: str | None = None) -> list[dict]:
-    """Skip the first ``offset`` items, keep only ``templates`` (if given), then take the first ``n``.
+               split: str | None = None, only_ids: set[str] | None = None) -> list[dict]:
+    """Skip the first ``offset`` items, keep only ``templates`` (if given) and ``only_ids`` (if given; every id must
+    exist, so a rerun cannot silently drop one), then take the first ``n``.
     On the train split, held-out templates are refused (and never returned)."""
     items = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
     if split in ("train", "train_real"):
@@ -452,6 +467,12 @@ def load_items(path: Path, n: int | None, offset: int = 0, templates: set[str] |
     items = items[offset:]
     if templates:
         items = [it for it in items if it.get("template") in templates]
+    if only_ids:
+        found = {it["id"] for it in items}
+        missing = sorted(only_ids - found)
+        if missing:
+            raise SystemExit(f"--only_ids: {len(missing)} id(s) not among the selected items, e.g. {missing[:3]}")
+        items = [it for it in items if it["id"] in only_ids]
     return items[:n] if n else items
 
 
@@ -466,6 +487,8 @@ def main(argv=None) -> dict:
     ap.add_argument("--offset", type=int, default=0, help="skip the first K items (train split: e.g. 2000 = past the sft pool)")
     ap.add_argument("--templates", default="", help="comma-separated template ids: only items of these templates "
                     "(held-out templates are refused for --split train)")
+    ap.add_argument("--only_ids", default="", help="run only these item ids: comma-separated, or @FILE (one id per line); "
+                    "each id must exist among the selected items")
     ap.add_argument("--seeds", default="0,1,2")
     ap.add_argument("--out", required=True, help="output dir (outside the repo)")
     ap.add_argument("--concurrency", type=int, default=32)
@@ -503,7 +526,7 @@ def main(argv=None) -> dict:
     data_root = Path(args.data_root)
     sel_templates = {t.strip() for t in args.templates.split(",") if t.strip()}
     items = load_items(Path(args.items) if args.items else data_root / f"{args.split}.jsonl", args.n,
-                       args.offset, sel_templates or None, args.split)
+                       args.offset, sel_templates or None, args.split, parse_only_ids(args.only_ids))
     if not items:
         sys.exit("[eval] no items selected (check --offset/--templates)")
     sandbox = make_sandbox(args.sandbox)
