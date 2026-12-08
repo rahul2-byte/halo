@@ -1,5 +1,5 @@
 {
- "out": "/home/zeek/Project/slop/white/halo-private/data/sft_r3b/sft_r3b_mix.jsonl",
+ "out": "data/sft_r3b/sft_r3b_mix.jsonl",
  "sha256": "7cbebbb52a540d6f40847c1b0e7db0cbade3bf6b88f59a38fd5b2da88545a84e",
  "counts": {
   "episodes_sampled": 1679,

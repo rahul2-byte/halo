@@ -20,8 +20,8 @@
 # them, collect.sh runs sensorbench/scripts/selfteach_collect.py over the shards.
 set -euo pipefail
 
-REPO=/home/zeek/Project/slop/white/halo-private
-RUNS_DIR="${RUNS_DIR:-/home/zeek/Project/slop/white/runs/selfteach2}"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+RUNS_DIR="${RUNS_DIR:-$(dirname "$REPO")/runs/selfteach2}"
 PARALLEL=8                       # one L40S container per shard, all at the same time
 STAGGER_S=60                     # start stagger between containers
 GPU=L40S
@@ -56,7 +56,7 @@ say "plan: $PARALLEL shards x 250 items x 4 seeds = $((PARALLEL * 250 * 4)) epis
 # ---- launch one shard per systemd user unit, staggered
 for i in $(seq 0 $((PARALLEL - 1))); do
   say "launching shard $i (unit selfteach2-shard-$i, ITEMS_TAR=selfteach2/shard$i.tar)"
-  systemd-run --user --collect --setenv=PATH=/home/zeek/.local/bin:/usr/local/bin:/usr/bin \
+  systemd-run --user --collect --setenv=PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin" \
     --unit="selfteach2-shard-$i" bash "$REPO/runs/selfteach2/run_shard.sh" "$i" >> "$LOG" 2>&1
   [ "$i" -lt $((PARALLEL - 1)) ] && { say "stagger: sleeping ${STAGGER_S}s"; sleep "$STAGGER_S"; }
 done

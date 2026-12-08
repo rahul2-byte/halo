@@ -4,8 +4,8 @@
 # $RUNS_DIR/results/shard<i>/, and write shard_paths.txt ("<i> <local dir>") for collect.sh.
 #   bash runs/selfteach2/fetch_results.sh
 set -euo pipefail
-REPO=/home/zeek/Project/slop/white/halo-private
-RUNS_DIR="${RUNS_DIR:-/home/zeek/Project/slop/white/runs/selfteach2}"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+RUNS_DIR="${RUNS_DIR:-$(dirname "$REPO")/runs/selfteach2}"
 cd "$REPO"
 set -a; . ./.env; set +a
 : "${HF_TOKEN:?HF_TOKEN missing in .env}"

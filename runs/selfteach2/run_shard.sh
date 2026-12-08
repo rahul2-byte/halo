@@ -5,10 +5,10 @@
 #   bash runs/selfteach2/run_shard.sh 3
 set -euo pipefail
 i="${1:?usage: run_shard.sh <shard index 0-7>}"
-REPO=/home/zeek/Project/slop/white/halo-private
-RUNS_DIR="${RUNS_DIR:-/home/zeek/Project/slop/white/runs/selfteach2}"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+RUNS_DIR="${RUNS_DIR:-$(dirname "$REPO")/runs/selfteach2}"
 cd "$REPO"
-export PATH=/home/zeek/.local/bin:/usr/local/bin:/usr/bin
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin"
 
 export GPU="${GPU:-L40S}"
 export TIMEOUT_MIN="${TIMEOUT_MIN:-120}"          # Modal hard cap 2 h -> max $3.90 at $1.95/h

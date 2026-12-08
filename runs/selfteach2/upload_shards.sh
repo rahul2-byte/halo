@@ -3,7 +3,7 @@
 # rahulsingh22/sensorbench) — this is the ITEMS_TAR each Modal shard downloads. Needs HF_TOKEN from .env.
 #   bash runs/selfteach2/upload_shards.sh
 set -euo pipefail
-REPO=/home/zeek/Project/slop/white/halo-private
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO"
 set -a; . ./.env; set +a
 : "${HF_TOKEN:?HF_TOKEN missing in .env}"

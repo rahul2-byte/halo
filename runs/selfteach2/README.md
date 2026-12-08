@@ -25,7 +25,7 @@ Settings: t16libs = `--max_turns 16 --stateful_sandbox --sci_libs --prompt_varia
    (`check_answer_grounding.py` logic), shortest per item, SFT rows in the `sft_selfdistill.jsonl` format already in
    t16libs form; `rl_items.jsonl` = items with pass rate 1–3 of 4 (RL pilot set).
 
-`RUNS_DIR` defaults to `/home/zeek/Project/slop/white/runs/selfteach2` (logs, appids, results).
+`RUNS_DIR` defaults to `runs/selfteach2` in the parent of `halo-private/` (logs, appids, results).
 
 ## Sizing / cost (L40S $1.95/h)
 - Per shard: 250 items × 4 seeds = 1,000 episodes at 0.25–0.4 episodes/s per container = 2,500–4,000 s (42–67 min)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Part B of the answer-key audit (part A: /home/zeek/Project/slop/white/runs/run_audit.sh).
+# Part B of the answer-key audit (part A: runs/run_audit.sh in the parent of halo-private/).
 # Audits the real-data sets that part A did not cover, with the same teacher settings:
 #   eval_real_extra = items 101-200 of data/items/items_eval_real.tar (cap $0.90)
 #   heldout_real    = data/real/built/heldout_real.jsonl, 60 items (cap $0.60)
@@ -9,17 +9,17 @@
 #   bash runs/run_audit_partB.sh launch heldout_real
 #   bash runs/run_audit_partB.sh run <set> <cap_usd>      # the actual teacher_traces run (used by launch)
 #   bash runs/run_audit_partB.sh report                   # regenerate data/audit/report.md
-# Logs: /home/zeek/Project/slop/white/runs/audit_<set>.log. API keys come from .env, never printed.
+# Logs: <parent of halo-private>/runs/audit_<set>.log. API keys come from .env, never printed.
 set -euo pipefail
 
-WHITE=/home/zeek/Project/slop/white
-HP=$WHITE/halo-private
-UV=/home/zeek/.local/bin/uv
+HP="$(cd "$(dirname "$0")/.." && pwd)"
+WHITE="$(dirname "$HP")"
+UV="${UV:-$(command -v uv)}"
 LOGDIR=$WHITE/runs
 cd "$HP"
 
 set -a; . "$HP/.env"; set +a
-export PATH="/home/zeek/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 
 DEPS="pandas==2.3.3,numpy==2.4.6,openai,scipy==1.17.0,statsmodels==0.14.6,scikit-learn==1.8.0"
 py() { "$UV" run --no-project --python 3.12 --with "$DEPS" python "$@"; }
