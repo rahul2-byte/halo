@@ -19,6 +19,20 @@ On my hard test set of 320 questions, averaged over 3 seeds:
 | Tool calls per question | 8.6 | 6.4 |
 | Tokens per question | 7,700 | 3,600 |
 
+And next to much bigger models, on the same 200 hard questions (mean of 3 seeds for the 4B models, 1 run for the
+others):
+
+| Model | Accuracy |
+|---|---|
+| Inkling-2-Small | 99.5% |
+| Qwen3.8-27B | 98.5% |
+| Nemotron-3.5-Super | 97.5% |
+| My model (4B) | 84.3% |
+| Base Qwen3.5-4B | 78.7% |
+
+It closes about a quarter of the gap between the base 4B and the 27B. The gain is real, but the big models are still
+far ahead.
+
 So it is right more often, and it gets there with about half the tool calls and half the tokens. The gain is
 +5.3 points, 95% CI [+2.4, +8.3], paired over the same 320 items and 3 seeds.
 
@@ -118,11 +132,6 @@ Blending it back toward base fixed both, and cost 1.8 points on my own test.
 The last two rows are the problem. Those drops come from replies that hit the 8,192-token limit before they
 finish: 95 of 200 for my model against 46 for base on IFEval. When the replies do finish, they score the same
 as base (93% vs 93%).
-
-### Next to much bigger models
-
-On a 200-question part of the same test, Qwen3.8-27B, Nemotron-3.5-Super and Inkling-2-Small all score 97.5–99.5%.
-My model is not close to them. It is much better than the 4B it started from, at about a tenth of their size.
 
 ## What did not work
 
