@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Judged SensorBench eval, one command, on the public Halo image (one H100/H200/B200/B300, no tokens needed):
 #   bash sensorbench/scripts/judge_eval.sh --model <hub id> --seed <int> [--n <int>] [--dry-run]
-# Runs all 320 items of eval-hard-v1 with the t16libs recipe (stateful bwrap sandbox, sci libs, thinking on) through
+# Runs all 320 items of eval-hard-v1 with the t16libs recipe (stateful confined sandbox, sci libs, thinking on) through
 # sensorbench/scripts/eval.sh, then prints accuracy / precision / coverage / cut-off (sensorbench.eval.judge_summary).
 # --n is for smoke tests only (default and judged value: 320). --dry-run runs the preflight and prints the command.
 # Env (all optional): VLLM_SERVER_URL (existing endpoint serving the model name exactly; no local GPU/vLLM needed),
 #   EVAL_ITEMS_TAR (local tar, skips the download), EVAL_ITEMS_REPO, EVAL_ITEMS_FILE, EVAL_ITEMS_SHA256, EVAL_DEADLINE_S
-#   (default 5400, includes vLLM start-up), EVAL_SANDBOX (default bwrap), EVAL_CONCURRENCY (default 48),
+#   (default 5400, includes vLLM start-up), EVAL_SANDBOX (default auto: bwrap if its real probe passes, else uidjail as root, else fail loud, never unconfined), EVAL_CONCURRENCY (default 48),
 #   JUDGE_OUT (results dir), JUDGE_WORK (venv + downloaded tar, outside the repo, default /var/tmp/judge_eval/work).
 [ -n "${BASH_VERSION:-}" ] || { echo "[judge] run this with bash: bash sensorbench/scripts/judge_eval.sh ..." >&2; exit 2; }
 set -euo pipefail
@@ -36,7 +36,8 @@ ITEMS_REPO="${EVAL_ITEMS_REPO:-rahulsingh22/sensorbench}"
 ITEMS_FILE="${EVAL_ITEMS_FILE:-items/eval_hard_v1.tar}"
 ITEMS_SHA="${EVAL_ITEMS_SHA256:-$SHA_PIN}"
 DEADLINE="${EVAL_DEADLINE_S:-5400}"
-SANDBOX="${EVAL_SANDBOX:-bwrap}"
+SANDBOX="${EVAL_SANDBOX:-auto}"
+case "$SANDBOX" in auto|bwrap|uidjail) ;; *) die "EVAL_SANDBOX must be auto, bwrap or uidjail (got '$SANDBOX')";; esac
 CONCURRENCY="${EVAL_CONCURRENCY:-48}"
 SLUG="$(echo "$MODEL" | tr '/: ' '___')"
 JUDGE_WORK="${JUDGE_WORK:-/var/tmp/judge_eval/work}"
@@ -53,9 +54,6 @@ fi
 command -v "$BASE_PY" >/dev/null 2>&1 || die "python3 not found; install Python >= 3.12"
 "$BASE_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' \
   || die "$BASE_PY is $("$BASE_PY" --version 2>&1); need Python >= 3.12 (run inside the Halo image)"
-if [ "$SANDBOX" = bwrap ]; then
-  command -v bwrap >/dev/null 2>&1 || die "bwrap not on PATH but EVAL_SANDBOX=bwrap; install bubblewrap or run inside the Halo image"
-fi
 if [ -n "${VLLM_SERVER_URL:-}" ]; then
   SERVER_DESC="existing endpoint VLLM_SERVER_URL (no local vLLM started)"
   GPU_DESC="not needed (VLLM_SERVER_URL set)"
@@ -83,6 +81,17 @@ else
   fi
 fi
 
+# ---- sandbox (resolved to a concrete confined backend; never "auto" and never unconfined)
+if [ "$DRY" = 1 ]; then
+  RESOLVED="$SANDBOX"
+  echo "[judge] sandbox: resolved at run time (mode $SANDBOX)"
+else
+  SB_OUT="$(PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m sensorbench.eval.judge_sandbox --mode "$SANDBOX")" \
+    || die "no usable confined sandbox for mode '$SANDBOX' (see JUDGE_SANDBOX_FAIL above)"
+  RESOLVED="$(printf '%s\n' "$SB_OUT" | sed -n 's/^SANDBOX=//p')"
+  echo "[judge] sandbox: $RESOLVED ($(printf '%s\n' "$SB_OUT" | sed -n 's/^REASON=//p'))"
+fi
+
 # ---- items
 if [ -n "${EVAL_ITEMS_TAR:-}" ]; then
   TAR="$EVAL_ITEMS_TAR"
@@ -108,7 +117,7 @@ else
 fi
 
 # ---- banner + command
-echo "[judge] model=$MODEL seed=$SEED n=$N sandbox=$SANDBOX concurrency=$CONCURRENCY deadline_s=$DEADLINE"
+echo "[judge] model=$MODEL seed=$SEED n=$N sandbox=$RESOLVED concurrency=$CONCURRENCY deadline_s=$DEADLINE"
 echo "[judge] items sha256: $SHA_RESULT | server: $SERVER_DESC | gpu: $GPU_DESC | out: $JUDGE_OUT"
 
 EVAL_ENV=(ITEMS_TAR="${TAR:-<downloaded tar>}" PYTHON="$PY" PYTHONUNBUFFERED=1 VLLM_REASONING_PARSER=qwen3
@@ -116,7 +125,7 @@ EVAL_ENV=(ITEMS_TAR="${TAR:-<downloaded tar>}" PYTHON="$PY" PYTHONUNBUFFERED=1 V
   EVAL_DEADLINE_S="$DEADLINE" EVAL_VARIANTS="$VARIANTS")
 [ -z "${VLLM_SERVER_URL:-}" ] || EVAL_ENV+=(VLLM_SERVER_URL="$VLLM_SERVER_URL")
 CMD=(bash sensorbench/scripts/eval.sh "$MODEL" --split eval --n "$N" --seeds "$SEED" --enable_thinking on
-  --sandbox "$SANDBOX" --concurrency "$CONCURRENCY" --out "$JUDGE_OUT")
+  --sandbox "$RESOLVED" --concurrency "$CONCURRENCY" --out "$JUDGE_OUT")
 
 if [ "$DRY" = 1 ]; then
   echo "[judge] dry-run: would run"
