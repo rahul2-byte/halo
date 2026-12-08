@@ -93,3 +93,12 @@ def to_openai_schema(node):
     if isinstance(node, list):
         return [to_openai_schema(x) for x in node]
     return node
+
+
+def mmlu_pro_letter(text: str) -> str | None:
+    """MMLU-Pro (options A-J): last 'Answer: X' / 'answer is (X)'; else a reply that is only a letter."""
+    m = re.findall(r"answer\s*(?:is)?\s*[:：]?\s*\**\(?([A-J])\)?(?![A-Za-z])", text, flags=re.I)
+    if m:
+        return m[-1].upper()
+    m = re.fullmatch(r"\s*\(?([A-J])\)?[.\s]*", text)
+    return m.group(1) if m else None
