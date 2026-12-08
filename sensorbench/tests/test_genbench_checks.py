@@ -1,4 +1,7 @@
+import pytest
+
 from sensorbench.genbench import checks as c
+from sensorbench.genbench import merge_retry as mr
 
 
 def test_gsm8k():
@@ -54,3 +57,32 @@ def test_seeded_subset_is_stable():
     xs = list(range(541))
     s1, s2 = run_v2.seeded_subset(xs, 200), run_v2.seeded_subset(xs, 200)
     assert s1 == s2 and len(s1) == 200 and s1 == sorted(s1)
+
+
+def test_merge_replaces_error_row_and_keeps_good_row():
+    good = {"task": "gsm8k", "id": "1", "score": 1.0, "error": None}
+    bad = {"task": "gsm8k", "id": "2", "score": 0.0, "error": "APITimeoutError: timed out"}
+    retry = {"task": "gsm8k", "id": "2", "score": 1.0, "error": None}
+    out = mr.merge([good, bad], [retry])
+    assert out == [good, retry]
+    assert out[1]["score"] == 1.0 and out[1]["error"] is None
+
+
+def test_merge_replaces_skipped_row():
+    skipped = {"task": "mmlu_pro", "id": "5", "skipped": True}
+    kept = {"task": "mmlu_pro", "id": "6", "score": 0.0, "error": None}
+    retry = {"task": "mmlu_pro", "id": "5", "score": 1.0, "error": None}
+    assert mr.merge([skipped, kept], [retry]) == [retry, kept]
+
+
+def test_merge_raises_when_bad_row_has_no_retry_row():
+    base = [{"task": "bfcl", "id": "9", "error": "boom"}]
+    with pytest.raises(ValueError, match="no retry row"):
+        mr.merge(base, [])
+
+
+def test_merge_raises_when_retry_row_matches_no_bad_row():
+    base = [{"task": "bfcl", "id": "9", "error": "boom"}, {"task": "bfcl", "id": "3", "score": 1.0, "error": None}]
+    retry = [{"task": "bfcl", "id": "9", "score": 1.0, "error": None}, {"task": "bfcl", "id": "3", "score": 0.0}]
+    with pytest.raises(ValueError, match="match no bad base row"):
+        mr.merge(base, retry)

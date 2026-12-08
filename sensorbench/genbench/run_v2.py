@@ -97,6 +97,18 @@ def load_sets():
             "bfcl": seeded_subset(bf, N)}
 
 
+def only_pairs(sets, raw):
+    want = {(str(t), str(i)) for t, i in json.loads(raw)}
+    if not want:
+        raise SystemExit("--only-json is an empty list")
+    kept = {task: [d for d in ds if (task, str(d["id"])) in want] for task, ds in sets.items()}
+    found = {(task, str(d["id"])) for task, ds in kept.items() for d in ds}
+    missing = sorted(want - found)
+    if missing:
+        raise SystemExit(f"--only-json pairs match no item: {missing}")
+    return {task: ds for task, ds in kept.items() if ds}
+
+
 def load_ifeval_scorer():
     """lm-eval's IFEval checker, imported without lm_eval's heavy package __init__ (installed --no-deps)."""
     spec = importlib.util.find_spec("lm_eval")
@@ -191,12 +203,15 @@ def main():
     ap.add_argument("--deadline-s", type=float, default=0, help="stop submitting after this many seconds from start")
     ap.add_argument("--upload-repo", default="")
     ap.add_argument("--upload-path", default="")
+    ap.add_argument("--only-json", default="", help='JSON list of [task, id] pairs to run (retry); empty = all items')
     a = ap.parse_args()
     t_start = time.time()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     ifutils = load_ifeval_scorer()
     sets = load_sets()
+    if a.only_json:
+        sets = only_pairs(sets, a.only_json)
     if a.limit:
         sets = {k: v[:a.limit] for k, v in sets.items()}
     print("sizes:", {k: len(v) for k, v in sets.items()}, flush=True)
@@ -208,7 +223,7 @@ def main():
     rows = []
     try:
         wait_ready(proc, log)
-        client = OpenAI(base_url=f"http://127.0.0.1:{PORT}/v1", api_key="x", timeout=300, max_retries=0)
+        client = OpenAI(base_url=f"http://127.0.0.1:{PORT}/v1", api_key="x", timeout=1200, max_retries=0)
         jobs = [(t, d) for t, ds in sets.items() for d in ds]
 
         def one(job):

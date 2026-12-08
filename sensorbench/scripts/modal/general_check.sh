@@ -11,7 +11,7 @@ set -a; . "$REPO_ROOT/.env"; set +a
 [ -n "${HF_TOKEN:-}" ] && [ -n "${MODAL_TOKEN_ID:-}" ] && [ -n "${MODAL_TOKEN_SECRET:-}" ] || { echo "HF_TOKEN/MODAL_TOKEN_ID/MODAL_TOKEN_SECRET missing in .env" >&2; exit 1; }
 export MODEL="${1:?model id}"; : "${NAME:?NAME required}" "${OUT_DIR:?OUT_DIR required}" "${TIMEOUT_MIN:?TIMEOUT_MIN required}"
 OUT_DIR="$(mkdir -p "$OUT_DIR" && cd "$OUT_DIR" && pwd)"
-export NAME OUT_DIR TIMEOUT_MIN GPU="${GPU:-L40S}" OUT_REPO="${OUT_REPO:-rahulsingh22/sensorbench-runs}"
+export NAME OUT_DIR TIMEOUT_MIN ONLY_JSON="${ONLY_JSON:-}" GPU="${GPU:-L40S}" OUT_REPO="${OUT_REPO:-rahulsingh22/sensorbench-runs}"
 case "$GPU" in L40S) RATE=1.95;; A100-80GB) RATE=2.50;; H100) RATE=3.95;; *) echo "GPU must be L40S, A100-80GB or H100" >&2; exit 1;; esac
 echo "MAX COST: ${TIMEOUT_MIN}m x \$${RATE}/h (${GPU}) = \$$(python3 -c "print(round($TIMEOUT_MIN/60*$RATE,2))")"
 cd "$HERE"

@@ -50,13 +50,16 @@ SLIM_DROP = ("content", "reasoning", "call")
 
 
 @app.function(volumes={"/cache": hf_cache, "/vcache": vllm_cache}, gpu=GPU, timeout=max(TIMEOUT_MIN, 1) * 60, cpu=8, memory=65536)
-def run_check(model: str, name: str, hf_token: str, out_repo: str, limit: int, timeout_min: int, gpu: str) -> dict:
+def run_check(model: str, name: str, hf_token: str, out_repo: str, limit: int, timeout_min: int, gpu: str,
+              only_json: str = "") -> dict:
     t0 = time.time()
     ts = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     cmd = ["/work/evalenv/bin/python", "/work/genbench/run_v2.py", "--model", model, "--name", name, "--out", "/tmp/gc_out",
            "--deadline-s", str(timeout_min * 60 - MARGIN_S)]
     if limit:
         cmd += ["--limit", str(limit)]
+    if only_json:
+        cmd += ["--only-json", only_json]
     if out_repo:
         cmd += ["--upload-repo", out_repo, "--upload-path", f"genbench_v2/{ts}_{name}{'_smoke' if limit else ''}"]
     env = {**os.environ, "HF_TOKEN": hf_token, "HF_HOME": "/cache/hf", "HF_HUB_CACHE": "/cache/hf/hub", "HF_HUB_DISABLE_XET": "0",
@@ -88,7 +91,8 @@ def main():
     limit = int(os.environ.get("LIMIT") or 0)
     if not limit and not out_repo:
         raise SystemExit("OUT_REPO is required for a full run: per-item outputs are needed for the failure breakdown")
-    out = run_check.remote(os.environ["MODEL"], name, os.environ["HF_TOKEN"], out_repo, limit, TIMEOUT_MIN, GPU)
+    only_json = os.environ.get("ONLY_JSON", "")
+    out = run_check.remote(os.environ["MODEL"], name, os.environ["HF_TOKEN"], out_repo, limit, TIMEOUT_MIN, GPU, only_json)
     d = Path(os.environ["OUT_DIR"])
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{name}_items.jsonl").write_text("".join(json.dumps(r) + "\n" for r in out["rows"]))
