@@ -193,6 +193,7 @@ while [ $# -gt 0 ]; do
     --items_tar) ITEMS_TAR_ARG="$2"; shift 2;;
     --sandbox) EXTRA+=(--sandbox "$2"); shift 2;; --concurrency) EXTRA+=(--concurrency "$2"); shift 2;;
     --enable_thinking) EXTRA+=(--enable_thinking "$2"); shift 2;;
+    --only_ids) EXTRA+=(--only_ids "$2"); shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
