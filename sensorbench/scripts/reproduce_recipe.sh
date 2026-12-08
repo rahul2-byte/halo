@@ -14,8 +14,7 @@
 # Each step is a function. A step that fails stops the chain (set -e). Costs in RECIPE.md are the recorded ones.
 set -euo pipefail
 
-ROOT=/home/zeek/Project/slop/white
-HP="$ROOT/halo-private"
+HP="$(cd "$(dirname "$0")/../.." && pwd)"
 MODAL="uvx --offline --from modal==1.7.0 modal"
 STEPS=(sft_v3 merge_wise075 rl_c1 merge_rl_c1 restart_c2b rl_c3_pilot merge_rl_c3 blend_s040)
 
@@ -53,11 +52,10 @@ sft_v3() {
 }
 
 # 2. WiSE-FT 0.75 of SFT v3 over Qwen3.5-4B. Output: rahulsingh22/sensorbench-q35-sft-v3-wise075.
-# merge_modal.py lives in the lab repo runs/ folder, not in halo-private (copy it into the fork first).
 merge_wise075() {
   load_env
-  cd "$ROOT"
-  $MODAL run runs/q35_sft_v3_merged/merge_modal.py \
+  cd "$HP"
+  $MODAL run sensorbench/scripts/modal/merge_lora_modal.py \
     --mult 0.75 --out-repo rahulsingh22/sensorbench-q35-sft-v3-wise075
 }
 
@@ -75,8 +73,8 @@ rl_c1() {
 # 4. Merge RL c1 (step 60 adapter) into wise075. Output: rahulsingh22/sensorbench-q35-rl-c1-merged.
 merge_rl_c1() {
   load_env
-  cd "$ROOT"
-  $MODAL run runs/rl_c1_merged/merge_modal.py
+  cd "$HP"
+  $MODAL run sensorbench/scripts/modal/merge_rl_c1_modal.py
 }
 
 # 5. Start model #2: the RL c2 step-10 adapter (revision 2624fe171e5...) merged into rl-c1-merged, plus the
@@ -106,8 +104,8 @@ rl_c3_pilot() {
 # 7. Merge the c3 pilot adapter onto rl-c1-merged-r10. Output: rahulsingh22/sensorbench-q35-rl-c3-pilot-merged.
 merge_rl_c3() {
   load_env
-  cd "$ROOT"
-  $MODAL run runs/q35_sft_v3_merged/merge_modal.py \
+  cd "$HP"
+  $MODAL run sensorbench/scripts/modal/merge_lora_modal.py \
     --base-repo rahulsingh22/sensorbench-q35-rl-c1-merged-r10 \
     --adapter-repo rahulsingh22/sensorbench-q35-rl-c3-pilot \
     --out-repo rahulsingh22/sensorbench-q35-rl-c3-pilot-merged

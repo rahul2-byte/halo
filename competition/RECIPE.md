@@ -2,7 +2,7 @@
 
 Final model: `rahulsingh22/sensorbench-q35-blend-s040` (private until submission). Base: `Qwen/Qwen3.5-4B`.
 Everything is LoRA r64 / alpha 128 on the 12 required modules (GDN included), never full weights.
-Paths are relative to the repo root `/home/zeek/Project/slop/white` unless they start with `halo-private/`.
+Paths are relative to the repo root the repo root (the directory that holds `halo-private/`) unless they start with `halo-private/`.
 
 Status key: **recorded** = found in a file or job record. **inferred** = best reconstruction from the records, not a logged command. **not recorded** = no record found.
 
@@ -29,10 +29,10 @@ Run the chain with `halo-private/sensorbench/scripts/reproduce_recipe.sh --yes` 
 
 ## Step 2. WiSE-FT 0.75 of SFT v3 (merge into base)
 
-- Script: `runs/q35_sft_v3_merged/merge_modal.py` (recorded). It lives in the lab repo `runs/`, **not in halo-private**, so the public fork does not have it yet. Copy it into the fork before the reproduction.
+- Script: `sensorbench/scripts/modal/merge_lora_modal.py` (copied from the lab `runs/` folder into halo-private; the logic is unchanged).
 - Command (inferred from the merge report and the job record "WiSE-FT merge mult=0.75"):
   ```
-  uvx --offline --from modal==1.7.0 modal run runs/q35_sft_v3_merged/merge_modal.py \
+  uvx --offline --from modal==1.7.0 modal run sensorbench/scripts/modal/merge_lora_modal.py \
     --mult 0.75 --out-repo rahulsingh22/sensorbench-q35-sft-v3-wise075
   ```
 - Rule: W' = W + mult x (alpha/r) x B@A, fp32, rounded to bf16. Scale 1.5 (recorded: `merge_report_wise075.json`, MERGE_MANIFEST).
@@ -63,10 +63,10 @@ Run the chain with `halo-private/sensorbench/scripts/reproduce_recipe.sh --yes` 
 
 ### Step 3b. Merge RL c1 into wise075
 
-- Script: `runs/rl_c1_merged/merge_modal.py` (recorded; same lab-repo caveat as step 2).
+- Script: `sensorbench/scripts/modal/merge_rl_c1_modal.py` (recorded; same lab-repo caveat as step 2).
 - Command (inferred from the script's defaults and the merge report):
   ```
-  uvx --offline --from modal==1.7.0 modal run runs/rl_c1_merged/merge_modal.py
+  uvx --offline --from modal==1.7.0 modal run sensorbench/scripts/modal/merge_rl_c1_modal.py
   ```
   Defaults: base `rahulsingh22/sensorbench-q35-sft-v3-wise075`, adapter `rahulsingh22/sensorbench-q35-rl-c1`, out `rahulsingh22/sensorbench-q35-rl-c1-merged`, mult 1.0.
 - Output: `rahulsingh22/sensorbench-q35-rl-c1-merged` (private). Cost $0.10 (estimate, about 2.7 min CPU).
@@ -111,7 +111,7 @@ This is the start point `rahulsingh22/sensorbench-q35-rl-c1-merged-r10`.
   bash sensorbench/scripts/hf_jobs/push_code.sh
   bash sensorbench/scripts/hf_jobs/preflight_cpu.sh examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-rl-c3-pilot.yaml
   systemd-run --user --collect --unit sb-q35_rl_c3_pilot --setenv=PATH="$PATH" bash -c \
-    'cd /home/zeek/Project/slop/white/halo-private && set -a && . ./.env && set +a && \
+    'cd halo-private && set -a && . ./.env && set +a && \
      TAG=q35_rl_c3_pilot DATA_REPO=rahulsingh22/sensorbench-q35-rl-c3 CAP_USD=3 STEP_S_EST=110 \
      TRAINER_MIN=30 VLLM_MIN=33 TRAINER_FLAVOR=rtx-pro-6000 VLLM_FLAVOR=rtx-pro-6000 \
      bash sensorbench/scripts/hf_jobs/env_grpo_ng.sh examples/grpo/environmental/sensorbench/qwen35-4b-sensorbench-rl-c3-pilot.yaml'
@@ -122,10 +122,10 @@ This is the start point `rahulsingh22/sensorbench-q35-rl-c1-merged-r10`.
 
 ### Step 6b. Merge the c3 pilot
 
-- Script: `runs/q35_sft_v3_merged/merge_modal.py` (recorded; same lab-repo caveat).
+- Script: `sensorbench/scripts/modal/merge_lora_modal.py` (recorded; same lab-repo caveat).
 - Command (recorded in `runs/rl_c3_plan.md:125-127`; `MERGE_RC=0` in the attempt-2 log):
   ```
-  uvx --offline --from modal==1.7.0 modal run runs/q35_sft_v3_merged/merge_modal.py \
+  uvx --offline --from modal==1.7.0 modal run sensorbench/scripts/modal/merge_lora_modal.py \
     --base-repo rahulsingh22/sensorbench-q35-rl-c1-merged-r10 \
     --adapter-repo rahulsingh22/sensorbench-q35-rl-c3-pilot \
     --out-repo rahulsingh22/sensorbench-q35-rl-c3-pilot-merged
@@ -155,7 +155,7 @@ This is the start point `rahulsingh22/sensorbench-q35-rl-c1-merged-r10`.
 2. The exact RL c1 env line (`TAG`, `STEP_S_EST`) was inferred; the cap is recorded (step 3).
 3. The c2 launch command, c2 pool build command, and its seed check were not recorded (step 4a).
 4. The c3 pilot's code commit is a best reconstruction (`a0bfbc29`); the snapshot hash `95b9477e…` is not mapped to a commit (step 6).
-5. The `merge_modal.py` scripts live in `runs/` (lab repo), not in `halo-private/`. Any reproduction in the public fork needs them copied in.
+5. The merge scripts were copied from the lab `runs/` folder into `halo-private/sensorbench/scripts/modal/`. Their code is unchanged except the `merge_math.py` path.
 6. The WiSE-FT 0.75 merge command (step 2) is inferred from the report, not copied from a logged command.
 7. The full c3 60-step run was not launched; only the 9-step pilot is in the chain.
 8. Costs are timestamp estimates, not invoice figures, except the ones the job records give as caps.
