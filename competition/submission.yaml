@@ -122,7 +122,7 @@ finetune:
   generated_with: ["nebius: zai-org/GLM-5.3-Flash", "baseten: deepseek-ai/DeepSeek-V4-Pro-0813", "mistral: mistral-small-latest"]    # models that generated the data, each as "<service>: <model>"
   eval_command: "bash sensorbench/scripts/judge_eval.sh --model <hub id> --seed <int>"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "rahulsingh22/sensorbench (items/eval_hard_v1.tar, sha256 884b0ee2ef4b84108a138b887707f4bd853c2bde6f7af3a2546f1c600e128305)"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/rahul_singh__00/status/2131398456896020924"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
